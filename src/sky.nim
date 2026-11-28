@@ -22,8 +22,11 @@ proc hasSkyCache*(): bool =
     fileExists(skyDir() / "night" / "onsk.xml")
 
 proc skyImage*(p: Project, sky, face: string): string =
-  ## A face of a sky the project can use: its own, or level 0's.
-  if p.isCustomSky(sky): p.customSkyDir(sky) / face & ".tga" else: skyFace(sky, face)
+  ## A face of a sky the project can use: one imported into it, the level's
+  ## own (an AE map's), or level 0's.
+  if p.isCustomSky(sky): p.customSkyDir(sky) / face & ".tga"
+  elif p.isLevelSky(sky): p.levelSkyDir(sky) / face & ".tga"
+  else: skyFace(sky, face)
 
 proc skyCacheJob*(c: Config, logPath: string): Job =
   let

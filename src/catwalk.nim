@@ -51,6 +51,7 @@ proc frame(a: App) =
   a.pollLoads()
   a.autoLoad()
   a.restoreTextures()
+  a.pollLiveTextures()
   a.pollMcp(AppVersion)
   if a.dialog != nil:
     var done = false
@@ -60,9 +61,17 @@ proc frame(a: App) =
       a.dialog = nil
       if res.len > 0:
         let dir = res[0]
+        # Each import's dialog opens next time where this one took its files
+        # (for a picked folder: the folder holding it).
+        case purpose
+        of "textures", "texfile", "texfolder", "sky", "sounds", "models", "skysource":
+          a.cfg.noteImportDir(purpose, dir.parentDir)
+        of "fieldsound": a.cfg.noteImportDir("sounds", dir.parentDir)
+        else: discard
         case purpose
         of "textures": a.importTextures(res)
-        of "texsource": a.addTextureSource(dir)
+        of "texfile", "texfolder": a.addTextureSource(dir)
+        of "texorigin": a.texOriginPicked(dir)
         of "sounds": a.importSounds(res)
         of "models": a.importModels(res)
         of "fieldsound":
@@ -119,6 +128,7 @@ proc frame(a: App) =
   a.drawNamePrompt()
   a.drawSkyConvert()
   a.drawSkyImport()
+  a.drawAeMapImport()
   a.drawAmbientEditor()
   a.drawToolbar()
   if a.proj == nil:
@@ -268,14 +278,16 @@ proc main() =
   initLog(AppVersion, args)
   let forceMcp = "--mcp-server" in args
   args.keepItIf(it != "--mcp-server")
-  let a = App(cfg: loadConfig(), mcpForced: forceMcp, gridIndex: GridKeyBase + 3, snap: true, showGrid: true,
+  let a = App(cfg: loadConfig(), mcpForced: forceMcp, gridIndex: GridKeyBase + 3, snap: true, multiSnap: true, showGrid: true,
               hoverView: -1, maximized: -1, layout: pl1, previewParts: {ppLights, ppSounds, ppParticles, ppFog},
               previewSoundVolume: 1, previewMusicVolume: 1, dock: defaultDock(),
               opts: ViewOptions(mode: rmDynamicLight, models: true, sky: true), showDirections: true, showGizmos: true,
               showEditorOnly: true, notesRange: DefaultNotesRange, editorOnlyParts: {EditorOnlyPart.low .. EditorOnlyPart.high}, lastTime: epochTime(), zoom2D: 0.5, flySpeed: StartFlySpeed, texThumb: DefaultTexThumb, entityPreview: 0.75, newTexLevel: 1, soundOpen: {SoundGroup.sgLoop}, codeFontSize: DefaultCodeFontSize, scriptSoundVolume: 1.0,
               brushHeight: 64, rotateAngle: 15,
               moveBy: "0 0 0", shade: [200.0, 200, 200],
-              splitX: 0.55, splitY: 0.5, shapeSides: 8, shapeSteps: 4, treeAnchor: -1,
+              splitX: 0.55, splitY: 0.5, shapeSides: 8, shapeSteps: 4, shapeAxis: 1, shapeThickness: 8, shapeGroup: true,
+              spinAxis: 1, spinAngle: 90, spinSegments: 4,
+              treeAnchor: -1,
               extrudeHover: -1, browserPress: (-1, vec2(0, 0)), scaleBySize: true, rotAxis: 1, newSky: Skies[0],
               uvView: UvView(face: -1, height: DefaultUvViewH, grid: [1, 1]))
   for c in Categories: a.browserOpen.incl c.generic

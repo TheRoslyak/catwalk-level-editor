@@ -58,6 +58,8 @@ type
     gridThickness*: float     ## Grid line width in pixels, in the 2D and 3D views.
     mcpEnabled*: bool         ## Start the MCP server (mcp.nim) with Catwalk.
     mcpPort*: int
+    importDirs*: Table[string, string]  ## Each import's file dialog opens where it last took
+                                        ## its files (importDir); keyed by the import.
 
   Fog* = object
     ## The fog a level starts with: BSL's gl_fog_red/green/blue (0..1),
@@ -86,6 +88,10 @@ type
     skyGrade*: SkyGrade       ## Brightness, blend mode and tint of the sky.
     ambient*: array[3, int]   ## Baked lighting: color every lit corner gets before the lights' light.
     softShadows*: float       ## Baked lighting: how far around a corner it takes its light from, 0 = hard.
+    bounces*: int             ## Baked lighting: how many times light bounces off the faces, 0 = none.
+    bounceStrength*: float    ## Baked lighting: times the bounced light (1 = as the faces' colors give back).
+    bounceTint*: bool         ## Baked lighting: bounced light takes the textures' colors (else their brightness).
+    autoBounce*: bool         ## Automatic baking bakes the bounced light too (else only Bake light does).
     customTextures*: seq[string]      ## Textures in env/images imported by the user.
     adoptedTextures*: seq[string]     ## Textures in env/images copied from a collection when applied
                                       ## (adoptTexture): they go again once no face uses them.
@@ -93,6 +99,8 @@ type
     fog*: Fog                         ## Set in Level properties (fog.custom), else the scripts' own.
     textureSources*: seq[string]      ## Picture files and folders added as texture collections
                                       ## ("path:<path>"), enabled or not.
+    textureOrigins*: Table[string, string]  ## Imported textures: the picture each was made from
+                                            ## (Refresh and live editing read it again).
     preview*: bool            ## A throwaway copy of a game level, opened to look at (not saved
                               ## in project.json): Save asks for a project folder, Build is off.
 
@@ -119,6 +127,9 @@ const
   FogNearPlane* = 2'f32       ## Oni's camera near plane (ONcMotoko_NearPlane).
   DefaultFarPlane* = 10000'f32  ## Its far plane until gs_farclipplane_set changes it.
   DefaultAmbient* = [56, 56, 64]
+  MaxBounces* = 8
+  DefaultBounceStrength* = 1.0
+  MaxBounceStrength* = 4.0
   ## Faces of an ONSK skybox, in its SkyboxTextures order. The engine has no
   ## bottom face (Oni_Sky.c, M3cSkyBack is the last).
   SkyFaces* = ["top", "left", "right", "front", "back"]
@@ -194,6 +205,9 @@ proc loadConfig*(): Config =
                                    MinGridThickness, MaxGridThickness)
       result.mcpEnabled = j{"mcpEnabled"}.getBool
       result.mcpPort = clamp(j{"mcpPort"}.getInt(result.mcpPort), 1024, 65535)
+      let dirs = j{"importDirs"}
+      if dirs != nil and dirs.kind == JObject:
+        for k, v in dirs: result.importDirs[k] = v.getStr
       break
     except CatchableError: discard
   if getEnv("ONI_AE_DIR").len > 0: result.aeDir = getEnv("ONI_AE_DIR")
@@ -209,7 +223,19 @@ proc save*(c: Config) =
     "panInvertY": c.panInvertY, "moveSpeed": c.moveSpeed, "invertWheel": c.invertWheel,
     "moveTowardCursor": c.moveTowardCursor, "showTriangles": c.showTriangles,
     "gridColor": c.gridColor, "gridColor3D": c.gridColor3D, "gridThickness": c.gridThickness,
-    "mcpEnabled": c.mcpEnabled, "mcpPort": c.mcpPort}))
+    "mcpEnabled": c.mcpEnabled, "mcpPort": c.mcpPort, "importDirs": c.importDirs}))
+
+proc importDir*(c: Config, kind: string): string =
+  ## Where an import's file dialog opens: the folder it last took files from, else home.
+  let d = c.importDirs.getOrDefault(kind)
+  if d.len > 0 and dirExists(d): d else: getHomeDir()
+
+proc noteImportDir*(c: var Config, kind, dir: string) =
+  ## Remembers (and saves) the folder an import took its files from.
+  if dir.len == 0 or c.importDirs.getOrDefault(kind) == dir: return
+  c.importDirs[kind] = dir
+  try: c.save()
+  except CatchableError: discard
 
 proc noteOpened*(c: var Config, dir: string) =
   ## Moves dir to the front of the recent projects and saves the config.
@@ -399,6 +425,10 @@ proc oniDir*(p: Project): string = p.dir / "oni"
 proc objectsDir*(p: Project): string = p.dir / "objects"
 proc envDir*(p: Project): string = p.dir / "env"
 proc imagesDir*(p: Project): string = p.envDir / "images"
+proc photoPath*(p: Project): string =
+  ## Take Photo's picture of the map; Build puts it next to the level for Arklite's
+  ## Join page (level.ini [level] preview).
+  p.dir / "preview.png"
 
 # --- the game's textures ------------------------------------------------------
 # env/images holds them only so the editor can show them: a built level never
@@ -467,6 +497,38 @@ proc levelTitles*(c: Config): Table[int, string] =
   except CatchableError:
     return
   levelTitleCache = (stamp, result)
+
+proc hasLevel(dat: string): bool =
+  ## The file holds a level (an ONLV with data), read from its instance table only.
+  try:
+    var f = open(dat)
+    defer: f.close()
+    var head = newString(0x40)
+    if f.readBuffer(head[0].addr, head.len) != head.len: return false
+    let count = head.le32(0x14).int
+    if count <= 0 or count > 0x100000: return false
+    var desc = newString(count * 20)
+    if f.readBuffer(desc[0].addr, desc.len) != desc.len: return false
+    for i in 0 ..< count:
+      let at = i * 20
+      # Tags are stored backwards in the descriptors.
+      if desc[at .. at + 3] == "VLNO" and (desc.le32(at + 16) and DatPlaceholder) == 0: return true
+  except CatchableError: discard
+  false
+
+proc aeMaps*(c: Config): seq[int] =
+  ## AE maps: levels an AE package installed in the game folder, numbered
+  ## files (level<N>_Final.dat) of no original level, as Arklite's Custom Game
+  ## lists them. Only those with the level itself: an add-on whose level isn't
+  ## installed leaves a file of its own pieces (Omega Tournament's extra music
+  ## left a level 31 of one texture).
+  for f in walkFiles(c.gameData / "level*_Final.dat"):
+    let n = f.extractFilename["level".len .. ^1].split('_')[0]
+    if n.len == 0 or n.len > 3 or not n.allCharsInSet(Digits): continue
+    let level = n.parseInt
+    if level < 1 or level > 126 or level in OriginalLevels: continue
+    if level notin result and f.hasLevel: result.add level
+  result.sort
 
 var levelEnvCache: tuple[stamp: string, envs: Table[string, int]]
 
@@ -602,6 +664,19 @@ proc customSkyDir*(p: Project, sky: string): string = p.dir / "sky" / sky
 proc isCustomSky*(p: Project, sky: string): bool =
   sky.len > 0 and fileExists(p.customSkyDir(sky) / SkyFaces[0] & ".tga")
 
+proc levelSkyDir*(p: Project, sky: string): string =
+  ## The level's own sky, when it isn't one of level 0's (an AE map's), as
+  ## import found it: its faces and onsk.xml, for the views and graded copies.
+  p.dir / "levelsky" / sky
+
+proc isLevelSky*(p: Project, sky: string): bool =
+  sky.len > 0 and not p.isCustomSky(sky) and fileExists(p.levelSkyDir(sky) / SkyFaces[0] & ".tga")
+
+proc levelSkies*(p: Project): seq[string] =
+  for d in walkDirs(p.dir / "levelsky" / "*"):
+    if p.isLevelSky(d.lastPathPart): result.add d.lastPathPart
+  result.sort
+
 proc builtSky*(p: Project): string =
   ## The sky the built level links. A sky of level 0 with its own brightness
   ## or tint gets a copy of its own, or it would change for every level.
@@ -621,8 +696,11 @@ proc save*(p: Project) =
     "startSpawn": p.startSpawn,
     "scratch": p.scratch, "music": p.music, "musicVolume": p.musicVolume,
     "skyBrightness": p.skyGrade.brightness, "skyBlend": $p.skyGrade.blend, "skyTint": p.skyGrade.tint,
-    "autoBake": p.autoBake, "ambient": p.ambient, "softShadows": p.softShadows, "customTextures": p.customTextures,
+    "autoBake": p.autoBake, "ambient": p.ambient, "softShadows": p.softShadows,
+    "bounces": p.bounces, "bounceStrength": p.bounceStrength, "bounceTint": p.bounceTint, "autoBounce": p.autoBounce,
+    "customTextures": p.customTextures,
     "adoptedTextures": p.adoptedTextures, "textureCollections": p.textureCollections, "textureSources": p.textureSources,
+    "textureOrigins": p.textureOrigins,
     "fog": (if p.fog.custom: %*{"color": p.fog.color.mapIt(round(it.float, 4)), "start": round(p.fog.start.float, 4),
                                 "end": round(p.fog.finish.float, 4)} else: newJNull())}))
 
@@ -642,7 +720,9 @@ proc openProject*(dir: string): Project =
     startSavePoint: j{"startSavePoint"}.getInt, startSpawn: j{"startSpawn"}.getInt, scratch: j{"scratch"}.getBool,
     music: j{"music"}.getStr, musicVolume: j{"musicVolume"}.getFloat(DefaultMusicVolume),
     autoBake: j{"autoBake"}.getBool, ambient: DefaultAmbient, skyGrade: PlainSky,
-    softShadows: j{"softShadows"}.getFloat)
+    softShadows: j{"softShadows"}.getFloat, bounces: clamp(j{"bounces"}.getInt, 0, MaxBounces),
+    bounceStrength: clamp(j{"bounceStrength"}.getFloat(DefaultBounceStrength), 0, MaxBounceStrength),
+    bounceTint: j{"bounceTint"}.getBool(true), autoBounce: j{"autoBounce"}.getBool(true))
   let amb = j{"ambient"}.getElems
   if amb.len == 3:
     for i in 0 .. 2: result.ambient[i] = clamp(amb[i].getInt, 0, 255)
@@ -658,6 +738,9 @@ proc openProject*(dir: string): Project =
   for t in j{"adoptedTextures"}.getElems: result.adoptedTextures.add t.getStr
   for t in j{"textureCollections"}.getElems: result.textureCollections.add t.getStr
   for t in j{"textureSources"}.getElems: result.textureSources.add t.getStr
+  let origins = j{"textureOrigins"}
+  if origins != nil and origins.kind == JObject:
+    for k, v in origins: result.textureOrigins[k] = v.getStr
   let fog = j{"fog"}
   if fog != nil and fog.kind == JObject:
     result.fog = DefaultFog
@@ -794,6 +877,54 @@ proc geometryJob*(c: Config, p: Project, onDone: proc()): Job =
   ## For projects made before Catwalk edited geometry.
   newJob("Preparing geometry", p.logPath, geometrySteps(c, p) & @[action("Done", onDone)])
 
+proc levelSkySteps(c: Config, p: Project): seq[Step] =
+  ## The level's own sky, when it isn't one of level 0's (an AE map's), into
+  ## levelSkyDir: what the views draw and a graded copy starts from. Its faces
+  ## come out as level 0's do (sky.nim skyCacheJob). Level 0's skies: nothing.
+  let work = p.buildDir / "levelsky"
+  var faces: seq[(string, string)]   # TXMP instance name, face
+  proc ownSky(): string =
+    if p.sky.len > 0 and p.sky notin Skies and fileExists(p.oniDir / "ONSK" & p.sky & ".oni"): p.sky
+    else: ""
+  @[
+    command("Reading the level's sky", proc(): seq[string] =
+      if dirExists(work): removeDir(work)
+      let sky = ownSky()
+      if sky.len == 0: return
+      createDir(work / "xml")
+      createDir(work / "tga")
+      c.splitArgs("-extract:xml", work / "xml", p.oniDir / "ONSK" & sky & ".oni")),
+    commandFiles("Extracting the level's sky", proc(): FileCommand =
+      let sky = ownSky()
+      let xml = work / "xml" / "ONSK" & sky & ".xml"
+      if sky.len == 0 or not fileExists(xml): return
+      result.head = c.splitArgs("-extract:tga", work / "tga")
+      let x = readFile(xml)
+      let a = x.find("<SkyboxTextures>")
+      let b = x.find("</SkyboxTextures>")
+      if a < 0 or b < a: return
+      var i = a
+      for k in 0 .. SkyFaces.len:   # The five faces, then the bottom.
+        let s = x.find("<Link>", i)
+        if s < 0 or s > b: break
+        let e = x.find("</Link>", s)
+        if e < 0: break
+        let link = x[s + "<Link>".len ..< e].strip
+        if link.len > 0 and fileExists(p.oniDir / link & ".oni"):
+          faces.add (link, if k < SkyFaces.len: SkyFaces[k] else: SkyBottom)
+          result.files.add p.oniDir / link & ".oni"
+        i = e),
+    action("Keeping the level's sky", proc() =
+      let sky = ownSky()
+      if sky.len > 0 and faces.len > 0:
+        let dst = p.levelSkyDir(sky)
+        createDir(dst)
+        for (link, face) in faces:
+          let f = work / "tga" / link & ".tga"
+          if fileExists(f): moveFile(f, dst / face & ".tga")
+        copyFile(work / "xml" / "ONSK" & sky & ".xml", dst / "onsk.xml")
+      if dirExists(work): removeDir(work))]
+
 proc importSteps(c: Config, levelNumber: int, dir, folder, title: string,
                  onDone: proc(p: Project)): seq[Step] =
   ## Copies game level <levelNumber> into the new project folder dir.
@@ -801,6 +932,7 @@ proc importSteps(c: Config, levelNumber: int, dir, folder, title: string,
     dat = c.gameData / "level" & $levelNumber & "_Final.dat"
     p = Project(dir: dir, folder: folder, title: title, levelNumber: levelNumber,
                 source: "level" & $levelNumber & "_Final", ambient: DefaultAmbient, skyGrade: PlainSky,
+                bounceStrength: DefaultBounceStrength, bounceTint: true, autoBounce: true,
                 textureCollections: @["level", "custom"])
   if dirExists(dir): raise newException(IOError, "A project named " & folder & " already exists")
   if not fileExists(dat): raise newException(IOError, "Not found: " & dat)
@@ -813,7 +945,9 @@ proc importSteps(c: Config, levelNumber: int, dir, folder, title: string,
       if onlv.len == 0: raise newException(IOError, "no ONLV instance in " & dat)
       p.envName = onlv[0].splitFile.name["ONLV".len .. ^1]
       p.sky = p.findSky
-      p.save()),
+      p.save())]
+  steps.add levelSkySteps(c, p)
+  steps.add @[
     commandFiles("Extracting objects", proc(): FileCommand =
       (c.splitArgs("-extract:xml", p.objectsDir), globOni(p.oniDir, "BINACJBO"))),
     commandFiles("Extracting textures and rooms", proc(): FileCommand =
@@ -922,7 +1056,8 @@ proc newLevelJob*(c: Config, folder, title: string, textureLevels: seq[int], sky
     tex = dir / "build" / "textures"
     p = Project(dir: dir, folder: folder, title: title, envName: envNameFor(folder), sky: sky,
                 levelNumber: ScratchLevelNumber, source: "level" & $ScratchLevelNumber & "_Final",
-                scratch: true, ambient: DefaultAmbient, skyGrade: PlainSky, textureCollections: @["level", "custom"])
+                scratch: true, ambient: DefaultAmbient, skyGrade: PlainSky,
+                bounceStrength: DefaultBounceStrength, bounceTint: true, autoBounce: true, textureCollections: @["level", "custom"])
   if dirExists(dir): raise newException(IOError, "A project named " & folder & " already exists")
   for n in textureLevels:
     if not fileExists(c.gameData / "level" & $n & "_Final.dat"):
@@ -991,7 +1126,52 @@ proc levelTexturesJob*(c: Config, levels: seq[int], logPath: string): Job =
   for n in levels: steps.add levelTextureSteps(c, n)
   newJob("Extracting level textures", logPath, steps)
 
-proc fitPicture(src, dst: string, square = false) =
+proc uiTexturesDir*(): string =
+  ## Level 0's menu pictures, extracted for the Texture Browser.
+  catwalkCache() / "textures" / "ui"
+
+proc uiTexturesReady*(): bool = fileExists(uiTexturesDir() / ".done")
+
+proc extractUiTextures*(c: Config): int =
+  ## Writes the tiles of level 0's menu pictures (every TXMB: main menu, splash
+  ## screen, Load Game and Options backgrounds, 640x480 each in 6 tiles) to
+  ## uiTexturesDir; returns how many. Read straight from level0_Final: TXMB
+  ## +0x1c tile count, +0x20 links (descriptor << 8 or 1); TXMP +0x88 flags,
+  ## +0x8c width, +0x8e height, +0x90 format, +0x9c offset in the .raw.
+  ## Like the game levels' textures, these are only previews: a built level
+  ## names them, and the game finds them in the player's own level 0.
+  let dat = readFile(c.gameData / "level0_Final.dat")
+  let dataAt = dat.le32(0x20).int
+  let count = dat.le32(0x14).int
+  proc start(desc: int): int = dataAt + dat.le32(0x40 + desc * 20 + 4).int - 8
+  let dir = uiTexturesDir()
+  if dirExists(dir): removeDir(dir)
+  createDir(dir)
+  var raw = open(c.gameData / "level0_Final.raw")
+  defer: raw.close()
+  var byDesc: Table[int, DatInstance]
+  for x in datInstances(dat): byDesc[x.desc] = x
+  for x in datInstances(dat):
+    if x.tag != "TXMB" or (x.flags and DatPlaceholder) != 0: continue
+    let at = start(x.desc)
+    for i in 0 ..< dat.le32(at + 0x1c).int:
+      let desc = int(dat.le32(at + 0x20 + i * 4) shr 8)
+      if desc notin 0 ..< count or desc notin byDesc: continue
+      let t = byDesc[desc]
+      if t.tag != "TXMP" or (t.flags and DatPlaceholder) != 0: continue
+      let s = start(desc)
+      let (w, h) = (int(dat.le32(s + 0x8c) and 0xffff), int(dat.le32(s + 0x8c) shr 16))
+      let format = dat.le32(s + 0x90).int
+      let size = txmpDataSize(w, h, format)
+      if size <= 0 or w <= 0 or h <= 0: continue
+      var pixels = newString(size)
+      raw.setFilePos(dat.le32(s + 0x9c).int64)
+      if raw.readBuffer(pixels[0].addr, size) != size: continue
+      writeTga(dir / t.name & ".tga", decodeTxmp(pixels, w, h, format))
+      inc result
+  writeFile(dir / ".done", "")
+
+proc fitPicture*(src, dst: string, square = false) =
   ## src as a picture Oni can show, at dst (see pictures.nim).
   let img = readPicture(src)
   var (w, h) = fittedSize(img.width, img.height)
@@ -1023,6 +1203,7 @@ proc importTexturesJob*(c: Config, p: Project, files: seq[string],
   ## game texture takes their place: the game finds instances by name and
   ## level 0 is searched first. An existing texture is never overwritten.
   var names = new seq[string]
+  var origins = new Table[string, string]
   proc steps(i: int, file: string): seq[Step] =
     pictureSteps(c, file.extractFilename, file, p.buildDir / "import" / $i, proc(f: string) =
       let base = "CW_" & safeName(file)
@@ -1033,14 +1214,26 @@ proc importTexturesJob*(c: Config, p: Project, files: seq[string],
         inc n
       createDir(p.imagesDir)   # A level made with no textures has no env/images yet.
       fitPicture(f, p.imagesDir / name & ".tga")
-      names[].add name)
+      names[].add name
+      origins[][name] = file.absolutePath)
   var all: seq[Step]
   for i, file in files: all.add steps(i, file)
   all.add action("Done", proc() =
     p.customTextures.add names[]
+    for k, v in origins[]: p.textureOrigins[k] = v
     p.save()
     onDone(names[]))
   newJob("Importing textures", p.logPath, all)
+
+proc needsOniSplit*(picture: string): bool =
+  ## A picture only OniSplit reads (DDS, TIFF): it's converted by a job.
+  picture.splitFile.ext.toLowerAscii.strip(chars = {'.'}) in OniSplitFormats
+
+proc refreshTextureJob*(c: Config, src: string, dsts: seq[string], work, logPath: string): Job =
+  ## A texture's picture read again into its TGA copies (pictures OniSplit reads).
+  var all = pictureSteps(c, src.extractFilename, src, work, proc(f: string) =
+    for d in dsts: fitPicture(f, d))
+  newJob("Refreshing " & src.extractFilename, logPath, all)
 
 # --- texture collections from picture files and folders ----------------------
 
@@ -1126,7 +1319,7 @@ proc importSkyJob*(c: Config, p: Project, dir: string, faces: seq[tuple[file: st
   var name = "cw_" & safeName(dir.lastPathPart).toLowerAscii
   let base = name
   var n = 2
-  while dirExists(p.customSkyDir(name)):
+  while dirExists(p.customSkyDir(name)) or p.isLevelSky(name):
     name = base & "_" & $n
     inc n
   let sky = name
@@ -1150,7 +1343,7 @@ proc convertSkyJob*(c: Config, p: Project, file: string, kind: SkySource,
   var name = "cw_" & safeName(file).toLowerAscii
   let base = name
   var n = 2
-  while dirExists(p.customSkyDir(name)):
+  while dirExists(p.customSkyDir(name)) or p.isLevelSky(name):
     name = base & "_" & $n
     inc n
   let sky = name
@@ -1269,6 +1462,48 @@ proc doorSource(p: Project, dir: string, d: DoorBuild): string =
     if src.len > 0: copyInstanceUpper(src, shared) else: d.wanted.add tex
   result = dir / "doors.xml"
   writeFile(result, x)
+
+proc clampedGameTextures(gameData: string, first: int, names: HashSet[string]): Table[string, ClampAxes] =
+  ## Which of the named textures (upper case) don't repeat in the game: the
+  ## TXMP flags (+0x88 from the instance's start) of the game's own copy,
+  ## which a built level gets, found where gameTextures finds it (level 0,
+  ## then the project's level, then the others). Level 0's menu tiles
+  ## (UI backgrounds) have both DisableUWrap 0x4 and DisableVWrap 0x8.
+  var left = names
+  var levels = @[0, first]
+  for f in walkFiles(gameData / "level*_Final.dat"):
+    let n = f.extractFilename[5 .. ^1].split('_')[0]
+    if n.allCharsInSet(Digits) and n.parseInt notin levels: levels.add n.parseInt
+  for level in levels:
+    if left.len == 0: break
+    let path = gameData / &"level{level}_Final.dat"
+    if not fileExists(path): continue
+    let d = readFile(path)
+    let dataAt = d.le32(0x20).int
+    for x in datInstances(d):
+      if x.tag != "TXMP" or (x.flags and DatPlaceholder) != 0: continue
+      let key = x.name.toUpperAscii
+      if key notin left: continue
+      left.excl key
+      let flags = d.le32(dataAt + d.le32(0x40 + x.desc * 20 + 4).int - 8 + 0x88)
+      if (flags and 0xc) != 0: result[key] = ((flags and 4) != 0, (flags and 8) != 0)
+
+proc fitClampedTextures(c: Config, p: Project, model: Geometry) =
+  ## The game's non-repeating textures get UVs in 0..1 (fitClampedUvs); faces
+  ## that can't be are listed under Issues.
+  var names: HashSet[string]
+  for f in model.faces:
+    if f.verts.len >= 3 and not f.texture.startsWith("_marker"): names.incl f.texture.toUpperAscii
+  let clamped = clampedGameTextures(c.gameData, p.levelNumber, names)
+  if clamped.len == 0: return
+  let wrong = model.fitClampedUvs(clamped)
+  if wrong.len == 0: return
+  let f = open(p.logPath, fmAppend)
+  for fi in wrong:
+    f.writeLine &"warning: face {fi}: {model.faces[fi].texture} doesn't repeat in the game, and this face's " &
+                "texture reaches past one picture (or across its edge): the game stretches the picture's edge " &
+                "pixels there. Fit the texture to the face"
+  f.close()
 
 proc logFaceProblems(p: Project, model: Geometry) =
   ## One "<severity>: face N, corner K: ..." line per problem face; the Issues
@@ -1389,6 +1624,7 @@ proc scratchSteps(c: Config, p: Project, work, geo: string): seq[Step] =
       if dirExists(geo): removeDir(geo)
       model = if p.hasGeometry: loadGeometry(p.geometryPath) else: Geometry()
       logFaceProblems(p, model)
+      fitClampedTextures(c, p, model)
       let spins = p.projectSpins(model).filterIt(it.faces.len > 0)
       let spinXml = writeSpinSource(model, spins, geo / "src", p.imagesDir, p.markersDir)
       if spins.len > 0:
@@ -2198,21 +2434,29 @@ proc skySteps(c: Config, p: Project, work, geo: string): seq[Step] =
     sky = p.builtSky
     grade = p.skyGrade
     custom = p.isCustomSky(stock)
+    own = p.isLevelSky(stock)   # the level's own (an AE map's), as import kept it
   if custom or sky != stock:
     var faces = @SkyFaces
-    let hasBottom = custom and fileExists(p.customSkyDir(stock) / SkyBottom & ".tga")
+    let hasBottom = (custom and fileExists(p.customSkyDir(stock) / SkyBottom & ".tga")) or
+                    (own and fileExists(p.levelSkyDir(stock) / SkyBottom & ".tga"))
     if hasBottom: faces.add SkyBottom
     proc image(face: string): string =
-      if custom: p.customSkyDir(stock) / face & ".tga" else: skyFace(stock, face)
+      if custom: p.customSkyDir(stock) / face & ".tga"
+      elif own: p.levelSkyDir(stock) / face & ".tga"
+      else: skyFace(stock, face)
     proc skyXml(): string =
       if custom: return customSkyXml(sky, hasBottom)
-      # Level 0's own, for its stars and planets, with these faces.
-      let file = skyDir() / stock / "onsk.xml"
-      if not fileExists(file): raise newException(ValueError, "level 0's skies aren't extracted yet: try again in a moment")
+      # The original ONSK, for its stars and planets, with these faces.
+      let file = if own: p.levelSkyDir(stock) / "onsk.xml" else: skyDir() / stock / "onsk.xml"
+      if not fileExists(file):
+        if stock notin Skies:
+          raise newException(ValueError, "the project has no copy of the level's sky " & stock &
+                             ", so its brightness and tint can't change: import the level again")
+        raise newException(ValueError, "level 0's skies aren't extracted yet: try again in a moment")
       var links = ""
       for f in SkyFaces: links.add &"<Link>TXMP{sky}_{f}</Link>"
-      readFile(file).replaceSpan("SkyboxTextures",
-                                 "<SkyboxTextures>" & links & "<Link></Link></SkyboxTextures>")
+      links.add (if hasBottom: &"<Link>TXMP{sky}_{SkyBottom}</Link>" else: "<Link></Link>")
+      readFile(file).replaceSpan("SkyboxTextures", "<SkyboxTextures>" & links & "</SkyboxTextures>")
     result.add @[
       action("Preparing the sky", proc() =
         if dirExists(src): removeDir(src)
@@ -2281,6 +2525,7 @@ proc buildJob*(c: Config, p: Project, then: seq[Step] = @[]): Job =
         if dirExists(geo): removeDir(geo)
         model = loadGeometry(p.geometryPath)
         logFaceProblems(p, model)
+        fitClampedTextures(c, p, model)
         let rooms = if fileExists(p.bnvDae): @[p.bnvDae] else: @[]
         levelXml = writeLevelSource(model, geo / "src", p.envName, p.builtSky, p.imagesDir,
                                     p.markersDir, rooms)),
@@ -2369,6 +2614,10 @@ proc buildJob*(c: Config, p: Project, then: seq[Step] = @[]): Job =
       c.splitArgs("-import:pc", work, dat)),
     action("Writing level info", proc() =
       var ini = "[level]\nname=" & p.title & "\nsource=" & $p.levelNumber & "\n"
+      # Take Photo's picture, for Arklite's Join page (map_preview.c).
+      if fileExists(p.photoPath):
+        copyFile(p.photoPath, outDir / "preview.png")
+        ini.add "preview=preview.png\n"
       let levels = textureLevels(dat, game)
       if levels.len > 0: ini.add "\n[textures]\nlevels=" & levels.join(",") & "\n"
       # Items with their own respawn time, for Arklite (matched by type and position).

@@ -49,6 +49,7 @@ const iconPaths = {
   "bulb": (24, "M9 21c0 .55.45 1 1 1h4c.55 0 1-.45 1-1v-1H9v1zm3-19C8.14 2 5 5.14 5 9c0 2.38 1.19 4.47 3 5.74V17c0 .55.45 1 1 1h6c.55 0 1-.45 1-1v-2.26c1.81-1.27 3-3.36 3-5.74 0-3.86-3.14-7-7-7z"),
   "image": (24, "M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z"),
   "solid": (24, "M12 2a10 10 0 1 1 0 20a10 10 0 1 1 0-20z"),
+  "camera": (24, "M9 3h6l1.8 2H20a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h3.2zM12 7.8a4.7 4.7 0 0 0 0 9.4a4.7 4.7 0 0 0 0-9.4zM12 9.6a2.9 2.9 0 0 1 0 5.8a2.9 2.9 0 0 1 0-5.8z"),
   "contrast": (24, "M12 22c5.52 0 10-4.48 10-10S17.52 2 12 2 2 6.48 2 12s4.48 10 10 10zm1-17.93c3.94.49 7 3.85 7 7.93s-3.06 7.44-7 7.93V4.07z"),
   # Catwalk tools
   "cursor": (24, "M5 3l14 9.5-6.2 1.3 3.6 6.8-2.6 1.4-3.6-6.9L5 19z"),
@@ -58,6 +59,7 @@ const iconPaths = {
   "face": (24, "M7 4h14l-4 16H3z"),
   "scissors": (24, "M6 2.5a3.5 3.5 0 110 7 3.5 3.5 0 010-7zm0 2a1.5 1.5 0 100 3 1.5 1.5 0 000-3zm0 10a3.5 3.5 0 110 7 3.5 3.5 0 010-7zm0 2a1.5 1.5 0 100 3 1.5 1.5 0 000-3zM8.7 8.2L21 19.4V21h-1.4L7.4 9.7zm0 7.6l3.6-3.3 1.4 1.4-3.6 3.3zm5-5.4L19.6 5H21v1.6l-5.9 5.2z"),
   "rotate": (24, "M12 3a9 9 0 108.5 6h-2.2A7 7 0 1112 5v3l4-4-4-4z"),
+  "spinextrude": (24, "M11.00 20.24L20.49 19.91L18.51 12.52L10.12 16.98zM9.86 16.53L17.92 11.49L12.51 6.08L7.47 14.14zM7.02 13.88L11.48 5.49L4.09 3.51L3.76 13.00zM2 19h3v3H2z"),
   "scale": (24, "M3 3h8v2H6.4l5.3 5.3-1.4 1.4L5 6.4V11H3zm18 18h-8v-2h4.6l-5.3-5.3 1.4-1.4 5.3 5.3V13h2z"),
   "fliph": (24, "M11 2h2v20h-2zM9 6.5v11L2.5 12zm6 0l6.5 5.5L15 17.5z"),
   "flipv": (24, "M2 11h20v2H2zM6.5 9h11L12 2.5zm0 6h11L12 21.5z"),
@@ -70,7 +72,9 @@ const iconPaths = {
   "eye": (24, "M12 5c5 0 9 4.4 10 7-1 2.6-5 7-10 7S3 14.6 2 12c1-2.6 5-7 10-7zm0 3a4 4 0 100 8 4 4 0 000-8zm0 2.2a1.8 1.8 0 110 3.6 1.8 1.8 0 010-3.6z"),
   "eyeoff": (24, "M3.3 2l18.7 18.7-1.4 1.4-3.3-3.3A10.6 10.6 0 0112 19c-5 0-9-4.4-10-7a12 12 0 013.9-4.9L1.9 3.4zM12 5c5 0 9 4.4 10 7a11.8 11.8 0 01-2.7 3.8l-3.4-3.4A4 4 0 0012.6 8.1L9.9 5.4A10.7 10.7 0 0112 5z"),
   "hammer": (24, "M14.5 2.5l7 7-3 3-2-2-8.2 8.2-3-3L13.5 7.5l-2-2z"),
+  "multisnap": (24, "M2 13h8v8H2zM12 3h10v7.5H12zM12 13h10v8H12z"),
   "localaxes": (24, "M8.4 20.9L17.6 17.2L18.5 19.2L21.9 14.4L16.1 13.3L16.9 15.3L7.6 19.1zM8.9 19.6L5.2 10.4L7.2 9.5L2.4 6.1L1.3 11.9L3.3 11.1L7.1 20.4z"),
+  "group": (24, "M3 3h18v18H3zM5 5v14h14V5zM7 7h5v5H7zM12 12h5v5h-5z"),
   "uvlock": (24, "M4 4h7v7H4zm2 2v3h3V6zm7-2h7v7h-7zm2 2v3h3V6zM4 13h7v7H4zm2 2v3h3v-3zm9-2a3 3 0 013 3v1h1v4h-8v-4h1v-1a3 3 0 013-3zm0 2a1 1 0 00-1 1v1h2v-1a1 1 0 00-1-1z"),
 }
 
@@ -107,6 +111,28 @@ proc ringIcon(size: int): Image =
   let k = size / 16
   ctx.lineWidth = 1.5 * k
   ctx.strokeCircle(circle(vec2(size / 2, size / 2), size / 2 - 1.5 * k))
+
+proc circleModeIcon(size: int, mode: string): Image =
+  ## The cylinder's circle shapes, as TrenchBroom draws them (CircleEdgeAligned,
+  ## CircleVertexAligned, CircleScalable.svg): the bounding box, dimmer, and the
+  ## circle in it; the scalable one with arrows out of its middle.
+  result = newImage(size, size)
+  let k = size.float32 / 24
+  let t = scale(vec2(k, k))
+  # Strokes thicker than TrenchBroom's 1: at 16-20 pixels a thin one fades out.
+  result.strokePath(parsePath("M3.5 3.5h17v17h-17z"), color(1, 1, 1, 0.55), t, strokeWidth = 1.2)
+  let circle =
+    case mode
+    of "edge": "M15.5 3.5l5 5v7l-5 5h-7l-5-5v-7l5-5z"
+    of "vertex": "M18 6l2.5 6-2.5 6-6 2.5-6-2.5-2.5-6 2.5-6 6-2.5z"
+    else: "M14.5 3.5l4 2 2 4v5l-2 4-4 2h-5l-4-2-2-4v-5l2-4 4-2z"
+  if mode != "scalable":
+    result.fillPath(parsePath(circle), color(1, 1, 1, 0.25), t)
+  result.strokePath(parsePath(circle), color(1, 1, 1, 1), t, strokeWidth = 1.5)
+  if mode == "scalable":
+    for arrow in ["M8 11v-3h3l-1 1 2 2v1h-1l-2-2z", "M13 8h3v3l-1-1-2 2h-1v-1l2-2z",
+                  "M16 13v3h-3l1-1-2-2v-1h1l2 2z", "M11 16h-3v-3l1 1 2-2h1v1l-2 2z"]:
+      result.fillPath(parsePath(arrow), color(1, 1, 1, 1), t)
 
 proc tri(path: Path, a, b, c: Vec2) =
   path.moveTo(a); path.lineTo(b); path.lineTo(c); path.closePath()
@@ -180,6 +206,9 @@ proc addIcons*(builder: AtlasBuilder, scale = 1'f32) =
   for (name, path) in letterPaths:
     discard builder.addImage(name & "32", renderLetter(path, px(32)))
   discard builder.addImage("ring16", ringIcon(px(16)))
+  for mode in ["edge", "vertex", "scalable"]:
+    for size in [16, 20, 24, 32]:
+      discard builder.addImage("circle" & mode & $size, circleModeIcon(px(size), mode))
   # The point of a breadcrumb arrow, and the notch at its tail (see drawClassTrail).
   let tip = newImage(px(10), px(24))
   tip.fillPath(parsePath("M0 0L" & $tip.width & " " & $(tip.height / 2) & "L0 " & $tip.height & "z"), color(1, 1, 1, 1))

@@ -2,7 +2,7 @@
 
 import std/[os, strutils]
 import silky, pixie, opengl, bumpy
-import appstate, camera
+import appstate, camera, render, project
 
 proc shownViews*(a: App): seq[int] =
   for i in 0 .. 3:
@@ -55,3 +55,62 @@ proc saveScreenshots*(a: App, path: string) =
           else: "Saved " & $paths.len & " screenshots in " & path.parentDir)
   except CatchableError as e:
     a.say("Could not save the screenshot: " & e.msg, true)
+
+proc takePhoto*(a: App, vi: int) =
+  ## Take Photo: the 3D view vi drawn again offscreen as the game draws the level
+  ## (Dynamic Light, without the grid, selection, gizmos, editor-only faces or
+  ## compass), at its size on screen, saved as the project's preview.png for
+  ## Arklite. Run in App.afterFrame (the GL context, the frame's live colors and
+  ## particles).
+  if a.proj == nil or vi notin a.shownViews or a.views[vi].cam.kind != vk3D:
+    a.say("Take Photo needs a 3D view", true)
+    return
+  let b = a.views[vi].viewBody
+  let s = a.sk.uiScale
+  let (w, h) = (int32(b.w * s), int32(b.h * s))
+  var prev: GLint
+  glGetIntegerv(GL_FRAMEBUFFER_BINDING, prev.addr)
+  var fbo, color, depth: GLuint
+  glGenFramebuffers(1, fbo.addr)
+  glGenRenderbuffers(1, color.addr)
+  glGenRenderbuffers(1, depth.addr)
+  glBindRenderbuffer(GL_RENDERBUFFER, color)
+  glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, w, h)
+  glBindRenderbuffer(GL_RENDERBUFFER, depth)
+  glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h)
+  glBindRenderbuffer(GL_RENDERBUFFER, 0)
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo)
+  glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color)
+  glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth)
+  var img: Image
+  if glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE:
+    var opts = a.opts
+    opts.mode = rmDynamicLight
+    opts.rooms = false
+    opts.markers = false
+    a.rend.photo = true
+    a.rend.drawView(a.views[vi].cam, 0, 0, w, h, h, View3DBackground, opts)
+    a.rend.photo = false
+    var pixels = newSeq[uint8](w * h * 4)
+    glPixelStorei(GL_PACK_ALIGNMENT, 1)
+    glReadPixels(0, 0, w.GLsizei, h.GLsizei, GL_RGBA, GL_UNSIGNED_BYTE, pixels[0].addr)
+    img = newImage(w, h)
+    for row in 0 ..< h:
+      let src = (h - 1 - row) * w * 4
+      for col in 0 ..< w:
+        let p = src + col * 4
+        img.data[row * w + col] = rgbx(pixels[p], pixels[p + 1], pixels[p + 2], 255)
+  glBindFramebuffer(GL_FRAMEBUFFER, prev.GLuint)
+  glDeleteFramebuffers(1, fbo.addr)
+  glDeleteRenderbuffers(1, color.addr)
+  glDeleteRenderbuffers(1, depth.addr)
+  endViews(a.window.size.x, a.window.size.y)
+  if img == nil:
+    a.say("Could not take the photo: no offscreen buffer", true)
+    return
+  let path = a.proj.photoPath
+  try:
+    img.writeFile(path)
+    a.say("Saved the photo as " & path & ". Build puts it next to the level for Arklite's Join page")
+  except CatchableError as e:
+    a.say("Could not save the photo: " & e.msg, true)

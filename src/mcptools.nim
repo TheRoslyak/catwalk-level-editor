@@ -297,6 +297,10 @@ proc getFaces(a: App, j: JsonNode): JsonNode =
     if f.scriptId != 0: row["script_id"] = %f.scriptId
     if f.objectId != -1: row["object_id"] = %f.objectId
     if f.tinted: row["tint"] = %*[f.tint[0].int, f.tint[1].int, f.tint[2].int]
+    if f.light.unlit > 0: row["unlit"] = %f.light.unlit
+    if f.light.emissive:
+      let c = f.light.emitColor
+      row["emissive"] = %*{"color": [c[0].int, c[1].int, c[2].int], "radius": f.light.emitRadius}
     faces.add row
   %*{"total": hits.len, "faces": faces}
 
@@ -332,6 +336,37 @@ proc createBrush(a: App, j: JsonNode): JsonNode =
   a.clearSelection()
   a.selPieces.incl pc
   %*{"piece": pc}
+
+proc createShapeTool(a: App, j: JsonNode): JsonNode =
+  ## The shape tool's shapes (viewtools.createShape), with its options set as
+  ## the tool bar sets them.
+  a.needGeometry()
+  let name = j.strArg("shape")
+  var found = false
+  for k in ShapeKind:
+    if cmpIgnoreCase($k, name) == 0:
+      a.shape = k
+      found = true
+  if not found: fail "No shape " & name & " (Cuboid, Cylinder, Cone or Stairs)"
+  if j.hasKey("steps"): a.shapeSteps = clamp(j["steps"].getInt, 1, 64).float
+  if j.hasKey("sides"): a.shapeSides = clamp(j["sides"].getInt, 3, 96).float
+  if j.hasKey("climb"):
+    let c = ClimbNames.find(j["climb"].getStr)
+    if c < 0: fail "climb is one of " & ClimbNames.join(", ")
+    a.shapeClimb = c
+  let (p, q) = (j.vecArg("min"), j.vecArg("max"))
+  let dir = if j.hasKey("dir"): j.vecArg("dir") else: q - p
+  var attr = a.newFaceAttr
+  let texture = j{"texture"}.getStr
+  if texture.len > 0:
+    if texture notin a.textures: fail "No texture " & texture
+    attr.texture = texture
+  let pieces0 = a.geo.pieces.len
+  let err = a.createShape(min(p, q), max(p, q), dir, attr)
+  if err.len > 0: fail "Could not create the shape: " & err
+  var made = newJArray()
+  for pc in pieces0 ..< a.geo.pieces.len: made.add %pc
+  %*{"pieces": made}
 
 proc selectTool(a: App, j: JsonNode): JsonNode =
   a.needProject()
@@ -502,6 +537,7 @@ proc callTool(a: App, name: string, j: JsonNode): JsonNode =
   of "get_faces": a.getFaces(j)
   of "list_textures": a.listTextures(j)
   of "create_brush": a.createBrush(j)
+  of "create_shape": a.createShapeTool(j)
   of "select": a.selectTool(j)
   of "move_selection":
     a.needProject()

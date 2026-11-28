@@ -360,6 +360,84 @@ proc analysisOf(a: App, b: ScriptBuffer): Analysis =
     b.anIndex = a.scripts.indexVersion
   b.an
 
+# --- particles the trigger volumes start (Realtime preview) ----------------------------------
+
+var
+  diskCalls: Table[string, (Time, Analysis)]   ## Closed files' analyses, by modification time.
+  trgvStart: tuple[key: string, tags: HashSet[string]]
+
+proc trgvStartedTags(a: App): HashSet[string] =
+  ## The particle tags that `particle tag start` (or `do start`) starts in the
+  ## functions trigger volumes run on Entry or Inside, or in the functions those
+  ## call (fork and schedule included): the weather and room effects a player
+  ## walking there sees (level 19's snow, level 13's rooms). Scripts as the
+  ## Scripts panel has them, unsaved edits included. Names compare exactly, as
+  ## the game's do (strcmp: ONiParticle3_Command, the script symbol lookup).
+  if a.proj == nil: return
+  a.ensureScripts()
+  a.refreshScripts()
+  let e = a.scripts
+  var roots: seq[string]
+  for o in a.objects:
+    if o.tag != "TRGV": continue
+    for field in ["OSD/Scripts/Entry", "OSD/Scripts/Inside"]:
+      let name = o.node.xpath(field).str.strip
+      if name.len > 0 and name notin roots: roots.add name
+  let key = e.indexKey & "|" & roots.join(",")
+  if key == trgvStart.key: return trgvStart.tags
+  # Each function's started tags and the functions it calls; the first file
+  # declaring a name wins, as in the Scripts panel's index (open files first).
+  var starts, calls: Table[string, seq[string]]
+  proc scan(an: Analysis) =
+    var mine: HashSet[string]
+    for d in an.decls:
+      if d.isFunc and d.name notin starts:
+        mine.incl d.name
+        starts[d.name] = @[]
+        calls[d.name] = @[]
+    proc word(c: Call, k: int): string =
+      ## Argument k as the text the game compares; "" for a variable or an expression.
+      if k >= c.args.len or c.args[k].a != c.args[k].b: return ""
+      let t = an.toks[c.args[k].a]
+      if t.kind == tkString: return t.text.strip(chars = {'"'})
+      if t.kind != tkIdent or t.sem in {semLocal, semGlobal, semEngineVar} or
+         t.text in e.index.globals: return ""
+      t.text
+    for c in an.calls:
+      let fn = an.toks[c.tok].fn
+      if fn < 0 or fn >= an.decls.len or an.decls[fn].name notin mine: continue
+      let f = an.decls[fn].name
+      if c.name == "particle":
+        let tag = c.word(0)
+        if tag.len > 0 and (c.word(1) == "start" or (c.word(1) == "do" and c.word(2) == "start")):
+          starts[f].add tag
+      elif c.name != f:
+        calls[f].add c.name
+  var seen: HashSet[string]
+  for b in e.buffers:
+    seen.incl b.path
+    scan(a.analysisOf(b))
+  for f in e.files:
+    if f in seen or f notin e.disk: continue
+    let t = e.disk[f].time
+    if f notin diskCalls or diskCalls[f][0] != t:
+      var lines: seq[string]
+      try: lines = readFile(f).replace("\r\n", "\n").split('\n')
+      except IOError: discard
+      diskCalls[f] = (t, analyze(lines, lexBsl(lines), e.defs, e.index))
+    scan(diskCalls[f][1])
+  var tags: HashSet[string]
+  var done: HashSet[string]
+  var todo = roots
+  while todo.len > 0:
+    let f = todo.pop
+    if f in done or f notin starts: continue
+    done.incl f
+    for t in starts[f]: tags.incl t
+    todo.add calls[f]
+  trgvStart = (key, tags)
+  tags
+
 type ScriptView* = object
   ## A level script as the Scripts panel has it (the MCP's list_scripts and read_script).
   path*, rel*: string           ## Full path; relative to the project's IGMD folder.

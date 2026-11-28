@@ -36,6 +36,9 @@ const
   DefaultCodeFontSize* = 14
   SpotMarkTime* = 4.0             ## Seconds a spot the views were sent to (App.spotMarks) stays marked.
   GeometryLayer* = "GEOM"
+  PictureLevel* = -1               ## TexCollection.level of a picture file or folder.
+  UiLevel* = -2                    ## ... of level 0's menu pictures (UiCollection).
+  UiCollection* = "game:ui"
   MaxGeometryUndo = 80
 
 type
@@ -46,6 +49,7 @@ type
     toolEdge = "Edge"
     toolFace = "Face"
     toolClip = "Clip"
+    toolSpin = "Spin extrude" ## Turns the selected faces around an anchor into brushes (spinextrude.nim).
     toolRotate = "Rotate"
     toolScale = "Scale"
 
@@ -82,7 +86,7 @@ type
     dkNone, dkMove, dkBox, dkLook, dkOrbit, dkPan, dkDraw, dkHandles, dkExtrude, dkRotate,
     dkScale, dkClipPoint, dkPaint, dkPaintFaces, dkSlide, dkSplit, dkStamp, dkRotateCenter,
     dkClipNew, dkAssembleRect, dkAssembleDup, dkPlace, dkPaintTexture, dkGizmo, dkBoxFace, dkSelRect, dkCut, dkIgnore,
-    dkScaleObj
+    dkScaleObj, dkSpinAnchor
 
   Press* = object
     ## A left button press in a map view: a click until it moves 2 pixels,
@@ -116,6 +120,7 @@ type
     realtime*: bool                    ## Opened on a view's Realtime preview button.
     gizmos*: bool                      ## Opened on a view's Gizmos button.
     editorOnly*: bool                  ## Opened on a view's Editor-only button.
+    photo*: bool                       ## Opened on a 3D view's Take Photo button.
     classAdd*: string                  ## Opened on a class's + button: "+" for an event, else the event an action goes in.
     classParentsOf*: string            ## Opened on a breadcrumb: the class whose other parents it lists.
     ambient*: string                   ## Opened on a sound list's ambient: duplicating or editing it.
@@ -156,6 +161,7 @@ type
                                        ## on startWorld + axis*s nearest the mouse ray (TrenchBroom).
     vertical*: bool
     moved*: bool
+    anchorWasSet*: bool                ## Spin anchor drag: an anchor was there before (Esc puts it back).
     objs*: seq[LevelObject]
     startPose*: seq[(Vec3, Vec3)]
     startScales*: seq[Vec3]            ## Furniture scale gizmo: each of objs' scale at the start.
@@ -170,7 +176,10 @@ type
     extent*: (Vec3, Vec3)              ## Scale: original selection bounds.
     scaleAxes*: Vec3                   ## Scale: which bounds sides move (-1, 0, +1 per axis).
     startTime*: float
-    axis*: Vec3                        ## Rotate: axis; extrude: face normal; gizmo: arrow axis.
+    axis*: Vec3                        ## Rotate: axis; extrude: the direction the face moves (its
+                                       ## normal, or with local axes off the world axis nearest it);
+                                       ## gizmo: arrow axis.
+    faceNormal*: Vec3                  ## Extrude / slide / split / stamp: the dragged face's normal.
     along*: float32                    ## Gizmo: where the press was along the arrow's line.
     onPlane*: bool                     ## Gizmo: a square was grabbed; axis is its plane's normal.
     axisIdx*: int                      ## Gizmo / rotate ring: which of frame's axes is dragged.
@@ -201,13 +210,21 @@ type
     corners*: seq[Vec3]                ## Brush tool: polygon being stretched.
     angle*: float32
     painted*: HashSet[int]             ## Alt+drag: faces given the texture so far.
+    paintShifts*: seq[(int, Vec3)]     ## Alt+drag: each painted face and how far its
+                                       ## alignment moved (copyShift).
     wrap*: bool                        ## Alt+Shift+drag: alignment folds around edges.
+    wrapChain*: seq[(int, UVMap, Vec3)] ## Alt+Shift+drag: the source and each face painted since,
+                                       ## its alignment and the way the strip runs through it
+                                       ## (stripThrough, in its plane; zero when not known).
     lastMouse*: Vec2
     extrudes*: seq[DragPiece]          ## Extrude / slide / split / stamp: every piece moved.
     cutEdge*: (Vec3, Vec3)             ## Cut: the edge the cut leaves from (axis points away from it).
     cutEdges*: seq[(int, Vec3, Vec3)]  ## Cut: selected faces' open edges extending with it, it first.
     cutLines*: seq[(Vec3, Vec3)]       ## Cut: where it crosses the selected faces now.
     cutOutward*: bool                  ## Cut: dragged out past the edge, so it extends the surface.
+    cutSnaps*: seq[(float32, Vec3, Vec3)] ## Cut: selected faces' edges parallel to it (distance along
+                                       ## the axis, edge), for multisurface snapping.
+    cutSnapped*: seq[(Vec3, Vec3)]     ## Cut: the edges it snapped to now.
     snapLines*: seq[(Vec3, Vec3)]      ## Extrude / slide / split / stamp: (point, unit direction)
                                        ## each dragged corner travels, snapped onto grid planes.
 
@@ -248,6 +265,9 @@ type
     autoBake*: bool
     ambient*: array[3, int]
     softShadows*: float
+    bounces*: int
+    bounceStrength*: float
+    bounceTint*, autoBounce*: bool
     skyGrade*: SkyGrade
     fog*: Fog
 
@@ -277,12 +297,19 @@ type
     objs*: seq[LevelObject]
     group*: int32
 
+  LiveTexture* = object
+    ## A texture under live editing: its file's last seen state.
+    file*: string
+    stamp*: (Time, int64)        ## Modification time and size last read.
+    changedAt*: float            ## When a new stamp was first seen (0 = none waiting).
+
   TexCollection* = object
     ## Textures the Texture Browser can list: the level's own (id "level"), the
     ## ones imported into the project ("custom"), or another game level's
-    ## ("game:<n>"), which are copied into the project when first used.
+    ## ("game:<n>"), level 0's menu pictures ("game:ui"), or a picture file or
+    ## folder's ("path:..."); the last three are copied into the project when first used.
     id*, name*: string
-    level*: int                  ## Game level; 0 for the project's own, -1 for a picture file or folder.
+    level*: int                  ## Game level; 0 for the project's own, PictureLevel, UiLevel.
     source*: string              ## The picture file or folder (level -1).
     dir*: string
     ready*: bool                 ## Its textures are there (a game level's are extracted first).
@@ -440,6 +467,12 @@ type
     thumbsLoaded*: bool
     texSizes*: Table[string, (int, int)]  ## Texture name -> width, height (filled with the thumbnails).
     texAlpha*: Table[string, bool]  ## Texture name -> has see-through pixels (filled with the thumbnails).
+    liveTextures*: Table[string, LiveTexture]  ## Texture Browser's Live editing: textures whose
+                                    ## file is watched and read again on change. Never saved:
+                                    ## closing Catwalk (or the project) turns them all off.
+    liveCheck*: float               ## When the live textures' files were last looked at.
+    texOriginPending*: tuple[name: string, live: bool]  ## A texture whose picture the open
+                                    ## file dialog asks for, and whether for Live editing.
     densities*: Table[string, float32]
     views*: array[4, ViewPane]
     layout*: PaneLayout
@@ -456,6 +489,7 @@ type
     snap*: bool
     uvLock*: bool
     gizmoLocal*: bool               ## Gizmo arrows and rotate rings on the selected object's own axes.
+    multiSnap*: bool                ## Multisurface snapping: a cut snaps to the selected faces' parallel edges.
     showGrid*: bool
     opts*: ViewOptions
     layerHidden*: HashSet[string]
@@ -541,6 +575,7 @@ type
     particlePlayNext*: seq[SourceId]     ## Play pressed: for updateParticles.
     particleHaltNext*: seq[SourceId]     ## Stop pressed: for updateParticles.
     particleLoop*: bool                  ## The panel's Loop.
+    particleScriptTags*: HashSet[string] ## Tags the trigger volumes' scripts start (trgvStartedTags): they get Start.
     particleAutoBuild*: bool        ## Level 0's particles were extracted for it.
     particleLevelJob*: string       ## The oni folder whose decal textures were looked for.
     dupFlashAt*: float              ## When Ctrl+D last duplicated in place: the selection's lines flash white.
@@ -606,10 +641,24 @@ type
     scaleText*: string
     scaleBySize*: bool
     objScaleText*: string           ## Scale tool's factors for furniture (scaleObjects).
-    modelImportDir*: string         ## Where File > Import > Models as furniture last took a file.
     shape*: ShapeKind
     shapeSides*: float
     shapeSteps*: float
+    shapeClimb*: int                ## Stairs: which way they go up, viewtools.ClimbNames (0 = longer side).
+    shapeAxis*: int                 ## Cylinder: its axis, 0 X, 1 Y (up), 2 Z (TrenchBroom's Axis).
+    shapeCircle*: CircleMode        ## Cylinder: edge aligned, vertex aligned or scalable.
+    shapePrecision*: int            ## Cylinder, scalable circle: 0..3 for 12, 24, 48, 96 sides.
+    shapeHollow*: bool              ## Cylinder: wedges around a hole, shapeThickness thick.
+    shapeThickness*: float
+    shapeFan*: bool                 ## Cylinder, not hollow: ends as triangle fans around the middle.
+    shapeGroup*: bool               ## Shapes of more than one brush become a group (layout.json).
+    spinAnchor*: Vec3               ## Spin extrude: the point the faces turn around...
+    spinAnchorSet*: bool            ## ...once one is placed (clicked, dragged or typed),
+    spinAnchorText*: string         ## ...as its field shows it,
+    spinAxis*: int                  ## ...the world axis through it, 0 X, 1 Y (up), 2 Z,
+    spinAngle*: float               ## ...how far they turn (degrees, 1..360),
+    spinSegments*: float            ## ...in how many brushes,
+    spinHover*: tuple[ok: bool, pos: Vec3, view: int]  ## ...and where a click would put the anchor.
     splitX*, splitY*: float32       ## Map view dividers (fractions).
     entityBrowserH*: float32        ## Classes page: the class list's height.
     classListFolded*: bool          ## Classes page: the class list is down to its title.
@@ -681,7 +730,11 @@ type
     classCursor*: int
     classAutoBuild*: bool           ## Level 0's classes were extracted (or tried) unasked.
     classList*: seq[string]         ## Level 0's class names (from the class cache).
-    bakeKey*: string                ## Lights, ambient and geometry version as of the last bake.
+    bakeKey*: string                ## Lights, ambient and geometry version as of the last bake...
+    bounceKey*: string              ## ...and of the last one with the bounced light (Indirect light
+                                    ## automatically off: automatic bakes leave it out).
+    texturesChanged*: int           ## Counts textures read again from disk: their colors bounce.
+    albedos*: Table[string, (Time, int64, Vec3)]  ## Texture file -> its stamp and average color.
     bakeAt*, bakeTook*: float       ## When the last automatic bake ran, and how long it took.
     groups*: seq[Group]
     groupsRecorded*: seq[Group]     ## Groups as of the last undo step.
@@ -698,6 +751,13 @@ type
     skyImportFit*: SkyFit           ## Their edges, nil when one couldn't be read.
     skyImportScroll*: float32
     skyConvertOpen*: bool           ## Run > Add-Ons > Skybox Converter is up.
+    aeMapOpen*: bool                ## File > Import map from AE is up.
+    aeMapLevels*: seq[int]          ## Its AE maps (level numbers), looked up when it opened.
+    aeMapTitles*: Table[int, string] ## Their names, from level 0.
+    aeMapPick*: int                 ## Index into aeMapLevels (-1 = none).
+    aeMapName*: string              ## The new project's folder name.
+    aeMapSuggested*: string         ## The name Catwalk suggested: it follows the pick until changed.
+    aeMapScroll*: float32
     ambientEdit*: AmbientEdit       ## The ambient sound editor, nil when closed.
     skyConvertFile*: string         ## Its source picture.
     skyConvertKind*: SkySource
@@ -718,6 +778,7 @@ type
     texCollections*: seq[TexCollection]  ## Every collection there is (refreshCollections).
     texGroup*: bool                 ## Texture Browser: headed by collection (TrenchBroom's Group).
     texClosed*: HashSet[string]     ## Texture Browser: folded collection groups (collection ids).
+    texReveal*: string              ## Texture Browser: a texture to scroll to when it's drawn next (the Face tab's link).
     collAvailable*, collEnabled*: HashSet[string]  ## Texture Collections: selected rows.
     collScroll*: array[2, float32]  ## ...and their lists' scroll.
     showDirections*: bool           ## Entities show where they point.
@@ -728,6 +789,7 @@ type
     showEditorOnly*: bool           ## The Editor-only button: Invisible faces and objects' Notes...
     editorOnlyParts*: set[EditorOnlyPart]  ## ...which of them (never empty).
     notesRange*: float32            ## How far from the 3D camera objects' Notes start to show.
+    photoNoKonoko*: bool            ## Take Photo leaves out konoko_generic characters (right click it).
 
 # --- basics -------------------------------------------------------------------------------
 
@@ -792,7 +854,7 @@ proc defaultFov*(a: App): float32 =
 
 proc setupOpen*(a: App): bool = a.setupWin != nil and a.setupWin.visible
 
-proc modalOpen*(a: App): bool = a.setupOpen or a.settingsOpen or a.savePrompt != nil or a.namePrompt != nil or a.skyConvertOpen or a.skyImportDir.len > 0 or a.ambientEdit != nil
+proc modalOpen*(a: App): bool = a.setupOpen or a.settingsOpen or a.savePrompt != nil or a.namePrompt != nil or a.skyConvertOpen or a.skyImportDir.len > 0 or a.ambientEdit != nil or a.aeMapOpen
 
 proc toggleRealtime*(a: App) =
   ## Realtime preview: Sound objects play (panels.updateRealtime) and the
@@ -917,7 +979,9 @@ proc particleSource(a: App, o: LevelObject, nth: int): ParticleSource =
   if ds.len == 2:
     try: decal = vec2(parseFloat(ds[0]), parseFloat(ds[1]))
     except ValueError: discard
-  let started = o.node.xpath("OSD/Tag").str.strip == AutoStartTag
+  # The game compares tags exactly (strcmp in EPrTagHash_Retrieve).
+  let tag = o.node.xpath("OSD/Tag").str.strip
+  let started = tag == AutoStartTag or tag in a.particleScriptTags
   let m = objectMatrix(vec3(0, 0, 0), o.rot)
   ParticleSource(id: (o.id, nth), cls: cls, pos: o.pos, flags: flags, decalScale: decal,
     started: started,
@@ -1433,8 +1497,9 @@ proc geoCmd*(label: string, before, after: Geometry): Cmd =
 
 proc projSettings*(p: Project): ProjSettings =
   ProjSettings(title: p.title, sky: p.sky, music: p.music, musicVolume: p.musicVolume,
-               autoBake: p.autoBake, ambient: p.ambient, softShadows: p.softShadows, skyGrade: p.skyGrade,
-               fog: p.fog)
+               autoBake: p.autoBake, ambient: p.ambient, softShadows: p.softShadows,
+               bounces: p.bounces, bounceStrength: p.bounceStrength, bounceTint: p.bounceTint,
+               autoBounce: p.autoBounce, skyGrade: p.skyGrade, fog: p.fog)
 
 proc editProject*(a: App, label: string, before: ProjSettings, merge = "") =
   ## After a change to the level's settings: saves them and leaves an undo
@@ -1520,6 +1585,8 @@ proc applyCmd(a: App, c: Cmd, undo: bool) =
     elif s.musicVolume != p.musicVolume: setMusicVolume(s.musicVolume)
     (p.title, p.sky, p.music, p.musicVolume, p.autoBake, p.ambient, p.softShadows, p.skyGrade, p.fog) =
       (s.title, s.sky, s.music, s.musicVolume, s.autoBake, s.ambient, s.softShadows, s.skyGrade, s.fog)
+    (p.bounces, p.bounceStrength, p.bounceTint, p.autoBounce) =
+      (s.bounces, s.bounceStrength, s.bounceTint, s.autoBounce)
     p.save()
   of ckVisibility: a.setVis(if undo: c.visBefore else: c.visAfter)
   of ckGeometry, ckSelect: discard
@@ -1649,11 +1716,19 @@ proc refreshCollections*(a: App) =
       for f in walkFiles(c.dir / "*.tga"): c.textures.add f.splitFile.name
       c.textures.sort
     a.texCollections.add c
+  if fileExists(a.cfg.gameData / "level0_Final.dat"):
+    # The menu's background pictures: level 0 has them, so every player does.
+    var c = TexCollection(id: UiCollection, name: "UI backgrounds", level: UiLevel, dir: uiTexturesDir(),
+                          ready: uiTexturesReady())
+    if c.ready:
+      for f in walkFiles(c.dir / "*.tga"): c.textures.add f.splitFile.name
+      c.textures.sort
+    a.texCollections.add c
   for src in p.textureSources:
     # A picture file or a folder of them, turned into textures in the cache.
     let name = if dirExists(src) or not fileExists(src) and src.splitFile.ext.len == 0: src.lastPathPart & "/"
                else: src.extractFilename
-    var c = TexCollection(id: SourcePrefix & src, name: name, level: -1, dir: sourceTexturesDir(src),
+    var c = TexCollection(id: SourcePrefix & src, name: name, level: PictureLevel, dir: sourceTexturesDir(src),
                           ready: sourceTexturesReady(src), source: src)
     if c.ready:
       for f in walkFiles(c.dir / "*.tga"): c.textures.add f.splitFile.name
@@ -1688,8 +1763,12 @@ proc adoptTexture*(a: App, name: string) =
     a.textures.sort
     # From a picture file or folder: it's one of the level's custom textures now.
     for c in a.texCollections:
-      if c.level < 0 and src.parentDir == c.dir and name notin a.proj.customTextures:
+      if c.level == PictureLevel and src.parentDir == c.dir and name notin a.proj.customTextures:
         a.proj.customTextures.add name
+        # Its picture, for Refresh and Live editing once the collection is gone.
+        let files = sourcePictures(c.source)
+        let i = sourceTextureNames(files).find(name)
+        if i >= 0: a.proj.textureOrigins[name] = files[i]
         a.proj.save()
         break
     let keep = a.thumbsLoaded
@@ -1786,6 +1865,20 @@ proc newFaceAttr*(a: App): FaceAttr =
   ## face, else plain with the texture browser's current texture.
   if a.faceTemplate.texture.len > 0: a.faceTemplate else: defaultAttr(a.currentTexture)
 
+proc thumbImage(t: TgaImage): Image =
+  ## A texture's Texture Browser tile: see-through pixels over a checkerboard,
+  ## as image editors show them (8 squares across, whatever the texture's
+  ## size); square, at the texture's own size up to the largest zoom.
+  var img = newImage(t.width, t.height)
+  let cell = max(1, max(t.width, t.height) div 8)
+  for i in 0 ..< t.width * t.height:
+    let al = t.rgba[i * 4 + 3].int
+    let bg = if ((i mod t.width) div cell + (i div t.width) div cell) mod 2 == 0: 200 else: 120
+    proc ch(c: uint8): uint8 = uint8((c.int * al + bg * (255 - al)) div 255)
+    img.data[i] = rgbx(ch(t.rgba[i * 4]), ch(t.rgba[i * 4 + 1]), ch(t.rgba[i * 4 + 2]), 255)
+  let side = clamp(max(t.width, t.height), 1, MaxTexThumb.int)
+  result = if t.width == side and t.height == side: img else: img.resize(side, side)
+
 proc loadThumbnails*(a: App) =
   ## Texture browser thumbnails go into the UI atlas (one upload).
   if a.thumbsLoaded: return
@@ -1804,18 +1897,7 @@ proc loadThumbnails*(a: App) =
       let t = readTga(data)
       a.texAlpha[name] = t.seeThrough
       if key in sk.atlas.entries: continue
-      var img = newImage(t.width, t.height)
-      # See-through pixels over a checkerboard, as image editors show them
-      # (8 squares across, whatever the texture's size).
-      let cell = max(1, max(t.width, t.height) div 8)
-      for i in 0 ..< t.width * t.height:
-        let al = t.rgba[i * 4 + 3].int
-        let bg = if ((i mod t.width) div cell + (i div t.width) div cell) mod 2 == 0: 200 else: 120
-        proc ch(c: uint8): uint8 = uint8((c.int * al + bg * (255 - al)) div 255)
-        img.data[i] = rgbx(ch(t.rgba[i * 4]), ch(t.rgba[i * 4 + 1]), ch(t.rgba[i * 4 + 2]), 255)
-      # Square, at the texture's own size up to the largest zoom; drawn scaled.
-      let side = clamp(max(t.width, t.height), 1, MaxTexThumb.int)
-      let thumb = if t.width == side and t.height == side: img else: img.resize(side, side)
+      let thumb = thumbImage(t)
       if not sk.builder.addImage(key, thumb):
         sk.builder.growAtlas(sk.builder.size * 2)
         discard sk.builder.addImage(key, thumb)
@@ -1823,6 +1905,84 @@ proc loadThumbnails*(a: App) =
   sk.image = sk.builder.atlasImage
   sk.atlas = sk.builder.atlas
   sk.uploadAtlas()
+
+proc reloadThumbnail*(a: App, name: string) =
+  ## A texture's TGA changed: its tile, size and alpha are read again. A tile
+  ## of the same size is drawn over the old one; another size gets a new place.
+  if not a.thumbsLoaded: return   # They're all read on the next draw.
+  let key = "tex:" & name
+  let t = readTga(readFile(a.textureFile(name)))
+  a.texSizes[name] = (t.width, t.height)
+  a.texAlpha[name] = t.seeThrough
+  let thumb = thumbImage(t)
+  let sk = a.sk
+  if sk.builder == nil: sk.builder = newAtlasBuilderFromAtlas(sk.atlas, sk.image)
+  let e = sk.atlas.entries.getOrDefault(key)
+  if key in sk.atlas.entries and e.width == thumb.width and e.height == thumb.height:
+    sk.builder.atlasImage.draw(thumb, translate(vec2(e.x.float32, e.y.float32)), OverwriteBlend)
+  elif not sk.builder.addImage(key, thumb):
+    sk.builder.growAtlas(sk.builder.size * 2)
+    discard sk.builder.addImage(key, thumb)
+  sk.image = sk.builder.atlasImage
+  sk.atlas = sk.builder.atlas
+  sk.uploadAtlas()
+
+proc textureOrigin*(a: App, name: string): tuple[file: string, copies: seq[string]] =
+  ## The file a texture is made from, and its TGA copies made from it: the
+  ## picture of a file or folder collection, the picture an import took, else
+  ## the texture's own TGA (copies empty: there's nothing to convert). An
+  ## imported texture whose picture isn't known (imported before Catwalk kept
+  ## it, or the picture moved) gives file "": see textureOriginGuesses.
+  if a.proj == nil: return
+  var copies: seq[string]
+  let own = a.texturePath(name)
+  if fileExists(own): copies.add own
+  for c in a.texCollections:
+    if c.level == PictureLevel and c.ready and name in c.textures:
+      let files = sourcePictures(c.source)
+      let i = sourceTextureNames(files).find(name)
+      if i >= 0:
+        copies.add c.dir / name & ".tga"
+        return (files[i], copies)
+  let o = a.proj.textureOrigins.getOrDefault(name)
+  if o.len > 0 and fileExists(o): return (o, copies)
+  if name in a.proj.customTextures: return ("", copies)
+  (a.textureFile(name), @[])
+
+proc textureOriginGuesses*(a: App, name: string): seq[string] =
+  ## Pictures an imported texture may have been made from: those its name
+  ## comes from (CW_<NAME>, with or without a _2, _3... ending), in the
+  ## project's folder and its subfolders (not Catwalk's own) and in the
+  ## folder textures were last imported from.
+  if a.proj == nil: return
+  var bases = @[name]
+  let us = name.rfind('_')
+  if us > 3 and us < name.high and name[us + 1 .. ^1].allCharsInSet(Digits): bases.add name[0 ..< us]
+  proc matches(f: string): bool =
+    f.isPictureFile and ("CW_" & safeName(f)) in bases
+  var hits: seq[string]
+  const Own = ["env", "build", "oni", "objects", "classes", "IGMD", "sky", "sounds"]
+  for k, f in walkDir(a.proj.dir):
+    if k in {pcFile, pcLinkToFile}:
+      if matches(f): hits.add f
+    elif k == pcDir and f.lastPathPart notin Own:
+      for g in walkDirRec(f):
+        if matches(g): hits.add g
+  let dir = a.cfg.importDirs.getOrDefault("textures")
+  if dir.len > 0 and dirExists(dir):
+    for k, f in walkDir(dir):
+      if k in {pcFile, pcLinkToFile} and matches(f): hits.add f
+  var seen: HashSet[string]
+  for f in hits:
+    let full = try: f.expandFilename except OSError: f
+    if not seen.containsOrIncl(full): result.add full
+  result.sort
+
+proc setTextureOrigin*(a: App, name, file: string) =
+  ## Keeps the picture an imported texture is made from (project.json).
+  if a.proj == nil or a.proj.textureOrigins.getOrDefault(name) == file: return
+  a.proj.textureOrigins[name] = file
+  a.proj.save()
 
 proc loadSkyPreview*(a: App, path: string, maxW, maxH: float32, key = "") =
   ## The picture's preview goes into the UI atlas, once, under key (default:
@@ -1920,7 +2080,9 @@ proc loadLayout*(a: App) =
     if parts != {}: a.previewParts = parts
   a.showGizmos = j{"gizmos"}.getBool(a.showGizmos)
   a.uvLock = j{"uvLock"}.getBool(a.uvLock)
+  a.shapeGroup = j{"groupShapes"}.getBool(a.shapeGroup)
   a.gizmoLocal = j{"gizmoLocal"}.getBool(a.gizmoLocal)
+  a.multiSnap = j{"multisurfaceSnap"}.getBool(a.multiSnap)
   a.uvView.height = clamp(j{"uvViewHeight"}.getFloat(a.uvView.height), MinUvViewH, MaxUvViewH).float32
   let ug = j{"uvGrid"}
   if ug != nil and ug.kind == JArray and ug.len == 2:
@@ -1936,6 +2098,7 @@ proc loadLayout*(a: App) =
         if $p == n.getStr: parts.incl p
     if parts != {}: a.editorOnlyParts = parts
   a.notesRange = clamp(j{"notesRange"}.getFloat(a.notesRange), MinNotesRange, MaxNotesRange).float32
+  a.photoNoKonoko = not j{"photoKonokoGeneric"}.getBool(not a.photoNoKonoko)
   a.previewSoundVolume = clamp(j{"realtimeSoundVolume"}.getFloat(a.previewSoundVolume), 0, 1)
   a.previewMusicVolume = clamp(j{"realtimeMusicVolume"}.getFloat(a.previewMusicVolume), 0, 1)
   let w = j{"window"}
@@ -1967,9 +2130,9 @@ proc saveLayout*(a: App) =
       "flySpeed": a.flySpeed, "renderMode": $a.opts.mode,
       "realtimePreview": a.previewParts.toSeq.mapIt($it),
       "gizmos": a.showGizmos, "gizmosHidden": a.gizmoHidden.toSeq.sorted,
-      "uvLock": a.uvLock, "gizmoLocal": a.gizmoLocal, "uvViewHeight": a.uvView.height, "uvGrid": a.uvView.grid,
+      "uvLock": a.uvLock, "groupShapes": a.shapeGroup, "gizmoLocal": a.gizmoLocal, "multisurfaceSnap": a.multiSnap, "uvViewHeight": a.uvView.height, "uvGrid": a.uvView.grid,
       "editorOnly": a.showEditorOnly, "editorOnlyParts": a.editorOnlyParts.toSeq.mapIt($it),
-      "notesRange": a.notesRange,
+      "notesRange": a.notesRange, "photoKonokoGeneric": not a.photoNoKonoko,
       "realtimeSoundVolume": a.previewSoundVolume, "realtimeMusicVolume": a.previewMusicVolume, "window": {"x": a.winPos.x, "y": a.winPos.y,
         "width": a.winSize.x, "height": a.winSize.y, "maximized": a.winMaximized}}))
   except CatchableError as e: a.say("Could not save the layout: " & e.msg, true)
@@ -2009,6 +2172,7 @@ proc closeProject*(a: App) =
   let preview = if a.proj.preview: a.proj.dir else: ""
   a.saveCamera()
   a.proj = nil
+  a.liveTextures.clear()
   if preview.len > 0:
     try: removeDir(preview)
     except CatchableError: discard
@@ -2146,26 +2310,80 @@ proc lightingKey*(a: App): string =
   ## Everything a bake depends on; a different key means the lighting is stale.
   if a.geo == nil or a.proj == nil: return ""
   result = $a.geo.version & "|" & $a.proj.ambient & "|" & $a.proj.softShadows
+  if a.proj.bounces > 0:
+    result.add &"|{a.proj.bounces}|{a.proj.bounceStrength}|{a.proj.bounceTint}|{a.texturesChanged}"
   for o in a.objects:
     if o.tag in LightTags: result.add "|" & o.snapshot
+
+proc indirectStale*(a: App): bool =
+  ## Light bounces, and it wasn't baked since the last change (Indirect light
+  ## automatically is off, or the last bake left it out).
+  a.proj != nil and a.geo != nil and a.proj.bounces > 0 and a.bounceKey != a.lightingKey
 
 proc ambientColor(a: App): Vec3 =
   vec3(a.proj.ambient[0].float32, a.proj.ambient[1].float32, a.proj.ambient[2].float32) / 255
 
+proc textureColor(a: App, name: string): Vec3 =
+  ## The texture's average color (0..1), read again when its file changes; mid
+  ## grey when it can't be read.
+  result = vec3(0.5, 0.5, 0.5)
+  let path = a.textureFile(name)
+  if path.len == 0: return
+  var stamp: (Time, int64)
+  try: stamp = (getLastModificationTime(path), getFileSize(path))
+  except CatchableError: return
+  if path in a.albedos:
+    let (t, size, c) = a.albedos[path]
+    if (t, size) == stamp: return c
+  try:
+    let img = readTga(readFile(path))
+    let pixels = img.rgba.len div 4
+    if pixels > 0:
+      let stride = max(1, pixels div 16384)
+      var sum: array[3, float]
+      var n = 0
+      for i in countup(0, pixels - 1, stride):
+        for k in 0 .. 2: sum[k] += img.rgba[i * 4 + k].float
+        inc n
+      result = vec3(float32(sum[0] / (n.float * 255)), float32(sum[1] / (n.float * 255)),
+                    float32(sum[2] / (n.float * 255)))
+  except CatchableError: discard
+  a.albedos[path] = (stamp[0], stamp[1], result)
+
+proc bounce(a: App, on: bool): Bounce =
+  ## The bake's light bouncing (none unless on): each face gives back its
+  ## texture's average color times its tint, or with Colored bounces off, the
+  ## brightness (Rec. 601 luma) of that.
+  if not on or a.proj.bounces <= 0: return
+  result = Bounce(passes: a.proj.bounces, strength: a.proj.bounceStrength.float32)
+  var colors: Table[string, Vec3]
+  result.albedo = newSeq[Vec3](a.geo.faces.len)
+  for fi, f in a.geo.faces:
+    if f.texture notin colors: colors[f.texture] = a.textureColor(f.texture)
+    let t = f.tint
+    var c = colors[f.texture] * (vec3(t[0].float32, t[1].float32, t[2].float32) / 255)
+    if not a.proj.bounceTint:
+      let y = 0.299'f32 * c.x + 0.587'f32 * c.y + 0.114'f32 * c.z
+      c = vec3(y, y, y)
+    result.albedo[fi] = c
+
 proc bakeLights*(a: App) =
   ## Bake light: replaces every visible face corner's color with the ambient
-  ## color plus the lights' light, as one undo step.
+  ## color plus the lights' light and the light bouncing off the faces, as one
+  ## undo step.
   if a.proj == nil or a.geo == nil:
     a.say("This project has no editable geometry to light", true)
     return
   let before = a.geo.clone
   let t0 = epochTime()
   let lights = a.lights
-  let n = a.geo.bakeLighting(lights, a.ambientColor, a.proj.softShadows.float32)
+  let n = a.geo.bakeLighting(lights, a.ambientColor, a.proj.softShadows.float32, a.bounce(true))
   if n > 0: a.push geoCmd("Bake lighting", before, a.geo)
   a.bakeKey = a.lightingKey
+  a.bounceKey = a.bakeKey
   let ms = int((epochTime() - t0) * 1000)
-  a.say &"Baked lighting from {lights.len} light(s): {n} corner color(s) changed ({ms} ms)"
+  let bounced = if a.proj.bounces > 0: &" and {a.proj.bounces} bounce(s)" else: ""
+  a.say &"Baked lighting from {lights.len} light(s){bounced}: {n} corner color(s) changed ({ms} ms)"
 
 proc bakeWaits*(a: App): bool =
   ## Automatic baking is on but won't run this frame: since it waits as long as
@@ -2174,17 +2392,20 @@ proc bakeWaits*(a: App): bool =
 
 proc autoBake*(a: App) =
   ## Once a frame: with automatic baking on, rebakes when a light, the ambient
-  ## color or the geometry changed. No undo step: the lighting follows the edit
+  ## color or the geometry changed (with the bounced light only when Indirect
+  ## light automatically is on). No undo step: the lighting follows the edit
   ## that changed it. On big levels it waits as long as the last bake took.
   if a.proj == nil or a.geo == nil or not a.proj.autoBake: return
   let key = a.lightingKey
-  if key == a.bakeKey: return
+  let withBounce = a.proj.autoBounce
+  if key == a.bakeKey and not (withBounce and a.indirectStale): return
   if a.bakeWaits: return
   let t0 = epochTime()
-  discard a.geo.bakeLighting(a.lights, a.ambientColor, a.proj.softShadows.float32)
+  discard a.geo.bakeLighting(a.lights, a.ambientColor, a.proj.softShadows.float32, a.bounce(withBounce))
   a.bakeAt = epochTime()
   a.bakeTook = a.bakeAt - t0
   a.bakeKey = a.lightingKey
+  if withBounce: a.bounceKey = a.bakeKey
 
 proc refreshGeometry*(a: App) =
   if a.geo == nil: return
@@ -2259,6 +2480,7 @@ proc loadProject*(a: App, p: Project) =
   a.thumbsLoaded = false
   a.texSizes.clear()
   a.texAlpha.clear()
+  a.liveTextures.clear()
   try:
     (a.files, a.objects) = loadObjects(p.objectsDir)
   except CatchableError as e:
@@ -2293,6 +2515,7 @@ proc loadProject*(a: App, p: Project) =
   if a.geo != nil: a.refreshGeometry()
   a.savePointList = p.savePoints
   a.bakeKey = a.lightingKey   # geometry.json was saved baked
+  a.bounceKey = a.bakeKey
   a.frameAll()
   if not p.preview: a.restoreCamera()
   if p.preview:
@@ -2780,6 +3003,24 @@ proc toggleGizmoLocal*(a: App) =
   a.gizmoLocal = not a.gizmoLocal
   a.saveLayout()
   a.say "Gizmo axes: " & (if a.gizmoLocal: "local (the selected object's own)" else: "world")
+
+proc toggleMultiSnap*(a: App) =
+  ## Multisurface snapping, kept between sessions like UV lock.
+  a.multiSnap = not a.multiSnap
+  a.saveLayout()
+  a.say "Multisurface snapping " & (if a.multiSnap: "on: cuts snap to the selected faces' parallel edges" else: "off")
+
+proc toggleShapeGroup*(a: App) =
+  ## TrenchBroom's Editor/Group brushes created by shape tool: kept between
+  ## sessions, saved at once.
+  a.shapeGroup = not a.shapeGroup
+  a.saveLayout()
+
+proc togglePhotoKonoko*(a: App) =
+  ## Take Photo with or without konoko_generic characters, kept between sessions.
+  a.photoNoKonoko = not a.photoNoKonoko
+  a.saveLayout()
+  a.say "Take Photo " & (if a.photoNoKonoko: "leaves out" else: "includes") & " konoko_generic"
 
 proc toggleUvLock*(a: App) =
   ## UV lock is kept between sessions (TrenchBroom's Editor/UV lock): saved at once.

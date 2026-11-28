@@ -578,6 +578,18 @@ proc groupSelection*(a: App, name: string) =
   a.push a.groupCmd("Group Selected Objects", geoBefore)
   a.say &"Grouped the selection as {name}"
 
+proc groupNewPieces*(a: App, pieces: seq[int32], name: string) =
+  ## The brushes a shape just made become one group named after it, in the
+  ## open group if any (TrenchBroom's CreateBrushesToolBase::createBrushes:
+  ## groupSelectedNodes in the same transaction). No undo step of its own: the
+  ## caller's push records the group.
+  if a.proj == nil or a.geo == nil or pieces.len < 2: return
+  let id = a.newGroupId
+  a.groups.add Group(id: id, name: name, parent: (if a.openGroups.len > 0: a.openGroups[^1] else: 0),
+                     link: a.newLink, xform: identityAffine())
+  for pc in pieces: a.geo.pieces[pc].group = id
+  a.geo.bump()
+
 proc ungroupSelection*(a: App) =
   ## Ctrl+Shift+G: the selected groups' contents go up a level; they stay selected.
   let (units, _) = a.selectedUnits

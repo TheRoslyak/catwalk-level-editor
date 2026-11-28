@@ -105,6 +105,13 @@ proc mcpTools*(): JsonNode =
       "and selects it. The texture defaults to the current one.",
       %*{"min": vec, "max": vec, "points": {"type": "array", "items": vec},
          "texture": {"type": "string"}}),
+    tool("create_shape", "Creates a shape as the shape tool does when its box is drawn: Cuboid, Cone " &
+      "(sides), Cylinder (sides, the current options otherwise) or Stairs (steps; climb: Longer side, " &
+      "+X, -X, +Z or -Z; Longer side climbs toward dir's sign on it). Sets those options as the tool would, and " &
+      "selects what it made. The texture defaults to the current one.",
+      %*{"shape": {"type": "string"}, "min": vec, "max": vec, "dir": vec,
+         "steps": {"type": "integer"}, "sides": {"type": "integer"}, "climb": {"type": "string"},
+         "texture": {"type": "string"}}, @["shape", "min", "max"]),
     tool("select", "Selects objects, pieces and faces.",
       %*{"objects": {"type": "array", "items": {"type": "object", "properties":
            {"tag": {"type": "string"}, "id": {"type": "integer"}}}},

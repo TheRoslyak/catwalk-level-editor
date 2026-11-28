@@ -39,6 +39,7 @@ type
     transform*: M4
     tint*: Vec4                    ## Solid in 3D.
     wire*: array[4, uint8]         ## Wireframe color in 2D.
+    noPhoto*: bool                 ## Left out of Take Photo's picture (Renderer.photo).
 
   MeshLayer = object
     vao, vbo: GLuint
@@ -96,6 +97,8 @@ type
     liveData: array[Layer, seq[LevelVert]]   ## CPU copies of the layers with live vertices.
     liveShown: bool                ## The animated colors are on the GPU (not the baked ones).
     grid3D*: float32               ## Grid size drawn on 3D faces; 0 = hidden.
+    photo*: bool                   ## drawView draws only what the game draws (Take Photo):
+                                   ## no grid, selection, gizmos, editor-only faces or compass.
     gridAlpha*: float32            ## Opacity of the 3D grid lines (render/Grid/Alpha).
     gridThickness*: float32        ## Grid line width in pixels, 2D and 3D views.
     brightness*: float32           ## Multiplies the 3D view's colors (render/Brightness).
@@ -173,6 +176,7 @@ type
     sky*: bool                     ## The level's skybox behind the 3D view.
 
 const
+  View3DBackground* = vec4(0.05, 0.055, 0.065, 1)   ## Behind the 3D views (and their photos).
   InvisibleTint = vec4(0.55, 0.95, 1.0, 0.30)
     ## Invisible faces: light cyan, drawn even with marker faces hidden so a
     ## brush that's invisible on every side can still be seen and clicked
@@ -650,6 +654,28 @@ proc forgetMissingTexture*(r: Renderer, path: string) =
     r.textures.del path
     r.geometryVersion = -1
 
+proc reloadTexture*(r: Renderer, path: string): bool =
+  ## The file of a loaded texture changed: its pixels go into the same GL
+  ## texture (every draw keeps its name), and the meshes are rebuilt, as its
+  ## see-through flag may have changed. False when it can't be read.
+  if path notin r.textures: return true
+  let tex = r.textures[path][0]
+  if tex == 0:
+    r.forgetMissingTexture(path)
+    return true
+  try:
+    let img = readTga(readFile(path))
+    glBindTexture(GL_TEXTURE_2D, tex)
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8.GLint, img.width.GLsizei, img.height.GLsizei, 0,
+      GL_RGBA, GL_UNSIGNED_BYTE, img.rgba[0].unsafeAddr)
+    glGenerateMipmap(GL_TEXTURE_2D)
+    r.textures[path] = (tex, img.seeThrough)
+    r.brightTextures[path] = isBrightForGrid(img.rgba)
+    r.textureLumas[path] = averageLuma(img.rgba)
+    r.geometryVersion = -1
+    result = true
+  except CatchableError: discard
+
 proc texture*(r: Renderer, path: string): (GLuint, bool) =
   if path in r.textures: return r.textures[path]
   result = (0.GLuint, false)
@@ -1103,6 +1129,7 @@ proc drawModels(r: Renderer, mvp: M4, is3D, textured: bool) =
   if not is3D: glPolygonMode(GL_FRONT_AND_BACK, GL_LINE)
   var lastUseTex, lastAlpha = -1
   for inst in r.modelInstances:
+    if r.photo and inst.noPhoto: continue
     let key = r.model(inst.path, inst.base, inst.image)
     let m = r.models[key].addr
     if m.vao == 0: continue
@@ -1111,7 +1138,8 @@ proc drawModels(r: Renderer, mvp: M4, is3D, textured: bool) =
     if lit:
       var nm = normalMatrix(inst.transform)
       glUniformMatrix3fv(r.uNormalMat, 1, GL_FALSE, nm[0].addr)
-    if is3D: glUniform4f(r.uLevelTint, inst.tint.x, inst.tint.y, inst.tint.z, inst.tint.w)
+    if r.photo: glUniform4f(r.uLevelTint, 1, 1, 1, 1)   # not the selected ones' red
+    elif is3D: glUniform4f(r.uLevelTint, inst.tint.x, inst.tint.y, inst.tint.z, inst.tint.w)
     else:
       let c = inst.wire
       glUniform4f(r.uLevelTint, c[0].float32 / 255, c[1].float32 / 255, c[2].float32 / 255, c[3].float32 / 255)
@@ -1398,6 +1426,9 @@ proc drawView*(r: Renderer, cam: Camera, x, y, w, h: int32, fbHeight: int32,
                bg: Vec4, opts: ViewOptions) =
   ## Renders one map view. (x, y) is the top-left corner in framebuffer pixels.
   let glY = fbHeight - y - h
+  let grid3D = r.grid3D
+  if r.photo: r.grid3D = 0
+  defer: r.grid3D = grid3D
   glViewport(x, glY, w, h)
   glEnable(GL_SCISSOR_TEST)
   glScissor(x, glY, w, h)
@@ -1503,6 +1534,13 @@ proc drawView*(r: Renderer, cam: Camera, x, y, w, h: int32, fbHeight: int32,
     r.fogNow = fogged
     r.drawSprites(cam, mvp)
     r.fogNow = false
+
+  if r.photo:
+    glDisable(GL_SCISSOR_TEST)
+    glDisable(GL_DEPTH_TEST)
+    glDepthMask(GL_TRUE)
+    glUseProgram(0)
+    return
 
   if not wire and r.layers[lPreview].vao != 0:
     # Brushes being created: textured and see-through (their edges are overlay lines).

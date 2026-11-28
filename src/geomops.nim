@@ -31,6 +31,7 @@ type
     scriptId*: int32
     color*: array[4, uint8]
     untint*: array[3, uint8]  ## Face.untint: 255 minus the tint (zero = untinted).
+    light*: FaceLight         ## Face.light: its unlit factor and emissive light.
     frame*: TexFrame          ## Mapping new faces get (World align when not ok).
 
   Side* = enum sideFront, sideBack, sideBoth
@@ -52,7 +53,7 @@ proc defaultAttr*(texture: string): FaceAttr =
   FaceAttr(texture: texture, color: [200'u8, 200, 200, 255])
 
 proc attrOf*(f: Face): FaceAttr =
-  FaceAttr(texture: f.texture, flags: f.flags, scriptId: f.scriptId, untint: f.untint,
+  FaceAttr(texture: f.texture, flags: f.flags, scriptId: f.scriptId, untint: f.untint, light: f.light,
            color: (if f.colors.len > 0: f.colors[0] else: [200'u8, 200, 200, 255]))
 
 # --- texture projection -------------------------------------------------------------------
@@ -194,6 +195,97 @@ proc texFrame*(g: Geometry, f: Face, density: float32): TexFrame =
 
 proc texFrame*(g: Geometry, fi: int, density: float32): TexFrame =
   g.texFrame(g.faces[fi], density)
+
+proc uvAffine(g: Geometry, f: Face): (bool, array[2, array[3, float]]) =
+  ## The face's UVs as an affine map of its plane's points: uv[i] = m[i][0]·q0 +
+  ## m[i][1]·q1 + m[i][2], q being a point on the face's paraxial axes (least
+  ## squares, as texFrame).
+  if f.verts.len < 3 or f.uvs.len != f.verts.len: return
+  let q = g.texQ(f, 1)
+  let n = q.len.float
+  var qm, um: array[2, float]
+  for k in 0 ..< q.len:
+    for i in 0 .. 1: qm[i] += q[k][i] / n
+    um[0] += f.uvs[k].x.float / n
+    um[1] += f.uvs[k].y.float / n
+  var sxx, sux: array[2, array[2, float]]
+  for k in 0 ..< q.len:
+    let dq = [q[k][0] - qm[0], q[k][1] - qm[1]]
+    let du = [f.uvs[k].x.float - um[0], f.uvs[k].y.float - um[1]]
+    for i in 0 .. 1:
+      for j in 0 .. 1:
+        sxx[i][j] += dq[i] * dq[j]
+        sux[i][j] += du[i] * dq[j]
+  let det = sxx[0][0] * sxx[1][1] - sxx[0][1] * sxx[1][0]
+  if sxx[0][0] * sxx[1][1] <= 0 or abs(det) < 1e-9 * sxx[0][0] * sxx[1][1]: return
+  let inv = [[sxx[1][1] / det, -sxx[0][1] / det], [-sxx[1][0] / det, sxx[0][0] / det]]
+  var m: array[2, array[3, float]]
+  for i in 0 .. 1:
+    for j in 0 .. 1:
+      m[i][j] = sux[i][0] * inv[0][j] + sux[i][1] * inv[1][j]
+    m[i][2] = um[i] - (m[i][0] * qm[0] + m[i][1] * qm[1])
+  (true, m)
+
+proc uvSpan*(g: Geometry, faces: openArray[int], first: int): (bool, array[2, float]) =
+  ## How far faces' corners reach along the texture's U and V, in repeats, all
+  ## measured with face first's mapping: its own UVs for its corners, the
+  ## affine map they make for the other faces' (meant for faces on its plane).
+  let f0 = g.faces[first]
+  if f0.uvs.len != f0.verts.len or f0.uvs.len == 0: return
+  var lo = [Inf.float, Inf]
+  var hi = [-Inf.float, -Inf]
+  proc grow(u, v: float) =
+    lo = [min(lo[0], u), min(lo[1], v)]
+    hi = [max(hi[0], u), max(hi[1], v)]
+  for uv in f0.uvs: grow(uv.x.float, uv.y.float)
+  var map: (bool, array[2, array[3, float]])
+  var mapped = false
+  let (ua, va) = paraxial(g.normal(f0))
+  for fi in faces:
+    if fi == first: continue
+    if not mapped:
+      map = g.uvAffine(f0)
+      mapped = true
+      if not map[0]: return
+    let m = map[1]
+    for v in g.faces[fi].verts:
+      let p = g.points[v]
+      let q = [p.dot(ua).float, p.dot(va).float]
+      grow(m[0][0] * q[0] + m[0][1] * q[1] + m[0][2], m[1][0] * q[0] + m[1][1] * q[1] + m[1][2])
+  (true, [hi[0] - lo[0], hi[1] - lo[1]])
+
+proc touchingOnPlane*(g: Geometry, first: int, among: openArray[int]): seq[int] =
+  ## Face first and the faces of among that lie on its plane, facing the same
+  ## way, and touch it or one another (a shared corner, or a corner on another's
+  ## edge, as at T-junctions): first comes first.
+  const Eps = 0.01'f32
+  let pl = g.facePlane(g.faces[first])
+  var cand: seq[int]
+  for fi in among:
+    if fi == first or fi notin 0 .. g.faces.high: continue
+    let f = g.faces[fi]
+    if f.verts.len < 3 or g.normal(f).dot(pl.n) < 0.999: continue
+    if f.verts.anyIt(abs(pl.dist(g.points[it])) > Eps): continue
+    cand.add fi
+  proc touches(a, b: Face): bool =
+    for va in a.verts:
+      let p = g.points[va]
+      for k in 0 ..< b.verts.len:
+        let (s, e) = (g.points[b.verts[k]], g.points[b.verts[(k + 1) mod b.verts.len]])
+        let d = e - s
+        let l2 = d.dot(d)
+        let t = if l2 > 0: clamp((p - s).dot(d) / l2, 0, 1) else: 0
+        if (s + d * t - p).length <= Eps: return true
+  result = @[first]
+  var done = newSeq[bool](cand.len)
+  var i = 0
+  while i < result.len:
+    let f = g.faces[result[i]]
+    for k, fi in cand:
+      if not done[k] and (touches(f, g.faces[fi]) or touches(g.faces[fi], f)):
+        done[k] = true
+        result.add fi
+    inc i
 
 proc setTexFrame*(f: var Face, old, t: TexFrame): TexFrame =
   ## Remaps the face's UVs from frame old to frame t: uv' = A'·A⁻¹·(uv − o) + o',
@@ -373,7 +465,7 @@ proc mapNewFace*(g: Geometry, f: var Face, attr: FaceAttr, density: float32) =
 proc addPolygon(g: Geometry, poly: seq[Vec3], attr: FaceAttr, piece: int32,
                 density: float32): int =
   var f = Face(texture: attr.texture, flags: attr.flags, scriptId: attr.scriptId,
-               untint: attr.untint, objectId: -1, piece: piece)
+               untint: attr.untint, light: attr.light, objectId: -1, piece: piece)
   for p in poly:
     f.verts.add g.points.len.int32
     g.points.add p
@@ -385,32 +477,60 @@ proc addPolygon(g: Geometry, poly: seq[Vec3], attr: FaceAttr, piece: int32,
 proc solidFromPlanes*(planes: seq[Plane]): seq[(int, seq[Vec3])] =
   ## Corners of the convex solid bounded by planes, per plane (CCW seen from
   ## outside). Planes that don't touch the solid are left out.
+  ## A corner has to be inside every plane within Eps: where faces meet at a
+  ## shallow angle (a round pipe's sides), the sides one apart cross just
+  ## outside the one between them, 0.08 out on a 32-sided pipe of radius 4,
+  ## which a looser test took for corners on that side. Corners closer than
+  ## Eps * 10 are one, and it lies on every plane that made any of them.
+  ## Corners are solved in float64: thousands of units from the origin,
+  ## float32 put ones where faces meet at a shallow angle 0.5 off.
   var pts: seq[Vec3]
+  var owners: seq[seq[int]]
   let n = planes.len
+  var ns: seq[DVec3]
+  for pl in planes: ns.add dvec3(pl.n.x, pl.n.y, pl.n.z)
   for i in 0 ..< n:
     for j in i + 1 ..< n:
       for k in j + 1 ..< n:
-        let (a, b, c) = (planes[i], planes[j], planes[k])
-        let det = a.n.dot(b.n.cross(c.n))
+        let det = ns[i].dot(ns[j].cross(ns[k]))
         if abs(det) < 1e-6: continue
-        let p = (b.n.cross(c.n) * a.d + c.n.cross(a.n) * b.d + a.n.cross(b.n) * c.d) / det
+        let p64 = (ns[j].cross(ns[k]) * planes[i].d.float64 + ns[k].cross(ns[i]) * planes[j].d.float64 +
+                   ns[i].cross(ns[j]) * planes[k].d.float64) / det
+        let p = vec3(p64.x.float32, p64.y.float32, p64.z.float32)
         var inside = true
         for pl in planes:
-          if pl.dist(p) > Eps * 10:
+          if pl.dist(p) > Eps:
             inside = false
             break
         if not inside: continue
-        var dup = false
-        for q in pts:
-          if (q - p).length < Eps * 10:
-            dup = true
+        var dup = -1
+        for q in 0 ..< pts.len:
+          if (pts[q] - p).length < Eps * 10:
+            dup = q
             break
-        if not dup: pts.add p
+        if dup < 0:
+          pts.add p
+          owners.add @[i, j, k]
+        else:
+          for m in [i, j, k]:
+            if m notin owners[dup]: owners[dup].add m
+  var made: seq[int]
   for i, pl in planes:
     var on: seq[Vec3]
-    for p in pts:
-      if abs(pl.dist(p)) < Eps * 10: on.add p
+    for q, p in pts:
+      if i in owners[q] or abs(pl.dist(p)) < Eps: on.add p
     if on.len < 3: continue
+    # The same side twice (a subtracted brush flush with the minuend's side,
+    # two intersected brushes sharing one): one face, the first plane's, so it
+    # keeps the attributes listed first. Two faces there drew over each other
+    # and a texture copy only reached one of them.
+    var twice = false
+    for j in made:
+      if planes[j].n.dot(pl.n) > 0.999 and on.allIt(abs(planes[j].dist(it)) < Eps):
+        twice = true
+        break
+    if twice: continue
+    made.add i
     var c = vec3(0, 0, 0)
     for p in on: c += p
     c /= on.len.float32
@@ -441,6 +561,420 @@ proc addBox*(g: Geometry, lo, hi: Vec3, attr: FaceAttr,
   var attrs: seq[FaceAttr]
   for _ in 0 .. 5: attrs.add attr
   g.addSolid(boxPlanes(min(lo, hi), max(lo, hi)), attrs, densityOf)
+
+# --- cylinders (TrenchBroom's BrushBuilder::createCylinder / createHollowCylinder) --------------
+
+type
+  CircleMode* = enum
+    ## TrenchBroom's CircleShape: EdgeAlignedCircle, VertexAlignedCircle, ScalableCircle.
+    cmEdgeAligned = "Align edge to bounding box"
+    cmVertexAligned = "Align vertices to bounding box"
+    cmScalable = "Scalable circle shape"
+
+  CircleShape* = object
+    mode*: CircleMode
+    sides*: int       ## Edge and vertex aligned: the number of sides (3..96).
+    precision*: int   ## Scalable: 0..3, for 12, 24, 48 or 96 sides.
+
+const ScalableSides* = [12, 24, 48, 96]
+
+proc sidesToPrecision*(sides: int): int =
+  ## TrenchBroom's numSidesToPrecision (switching to the scalable circle).
+  int(max(0.0, ceil(log2(sides.float64 / 12.0))))
+
+proc precisionToSides*(precision: int): int =
+  ## TrenchBroom's precisionToNumSides (switching from the scalable circle).
+  int(pow(2.0, precision.float64) * 12)
+
+proc convertCircle*(c: CircleShape, mode: CircleMode): CircleShape =
+  ## TrenchBroom's convertCircleShape: edge and vertex aligned keep the sides;
+  ## to and from scalable go through the precision.
+  result = c
+  result.mode = mode
+  if mode == cmScalable and c.mode != cmScalable: result.precision = sidesToPrecision(c.sides)
+  elif mode != cmScalable and c.mode == cmScalable: result.sides = precisionToSides(c.precision)
+
+# TrenchBroom is Z-up. Its views show X right and Y up from the top and Z up
+# from the front; Catwalk's top view shows X right and -Z up, its front view Y up.
+# So TrenchBroom's (x, y, z) is Oni's (x, -z, y): the shapes are worked out in
+# TrenchBroom's frame and come out looking as they do there.
+proc tbOfOni(p: DVec3): DVec3 = dvec3(p.x, -p.z, p.y)
+proc oniOfTb(p: DVec3): DVec3 = dvec3(p.x, p.z, -p.y)
+
+proc tbAxis(oniAxis: int): int =
+  ## Catwalk's X, Y (up), Z to TrenchBroom's x, z (up), y.
+  case oniAxis
+  of 0: 0
+  of 2: 1
+  else: 2
+
+proc fromXY(axis: int, p: DVec3): DVec3 =
+  ## rotation_matrix(Z, axis), the inverse of toXYMatrix's turn, without its
+  ## float noise (the corners come out on the box exactly).
+  case axis
+  of 0: dvec3(p.z, p.y, -p.x)
+  of 1: dvec3(p.x, p.z, -p.y)
+  else: p
+
+proc toXYMatrix(axis: int): array[3, array[3, float64]] =
+  ## TrenchBroom's rotation_matrix(vec3d::axis(axis), {0, 0, 1}) as vm works it
+  ## out (quat(from, to), then the quaternion's matrix), rows first. Turning by a
+  ## quarter leaves ~1e-16 where 0 and 1 belong; boundsXY keeps that noise, as it
+  ## decides which corner a wedge goes to when two are equally near.
+  var frm = [0.0, 0.0, 0.0]
+  frm[axis] = 1
+  let to = [0.0, 0.0, 1.0]
+  let cosA = frm[0] * to[0] + frm[1] * to[1] + frm[2] * to[2]
+  var x, y, z, w: float64
+  if abs(cosA - 1) <= 1e-12:
+    # `from` and `to` are equal: set_rotation({0, 0, 1}, 0).
+    (x, y, z, w) = (0.0 * sin(0.0), 0.0 * sin(0.0), 1.0 * sin(0.0), cos(0.0))
+  else:
+    var ax = [frm[1] * to[2] - frm[2] * to[1], frm[2] * to[0] - frm[0] * to[2],
+              frm[0] * to[1] - frm[1] * to[0]]
+    let len = sqrt(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2])
+    for i in 0 .. 2: ax[i] = ax[i] / len
+    let angle = arccos(cosA)
+    w = cos(angle / 2.0)
+    let sn = sin(angle / 2.0)
+    (x, y, z) = (ax[0] * sn, ax[1] * sn, ax[2] * sn)
+  let (x2, y2, z2) = (x * x, y * y, z * z)
+  [[1 - 2 * (y2 + z2), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+   [2 * (x * y + z * w), 1 - 2 * (x2 + z2), 2 * (y * z - x * w)],
+   [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x2 + y2)]]
+
+proc boundsXY(lo, hi: Vec3, axis: int): (DVec3, DVec3) =
+  ## bounds.transform(toXY), in TrenchBroom's frame: the box around the turned
+  ## corners, each summed as vm's matrix times vector does.
+  let m = toXYMatrix(axis)
+  var mn = dvec3(Inf, Inf, Inf)
+  var mx = dvec3(-Inf, -Inf, -Inf)
+  for k in 0 .. 7:
+    let c = tbOfOni(dvec3((if (k and 1) != 0: hi.x else: lo.x).float64,
+                          (if (k and 2) != 0: hi.y else: lo.y).float64,
+                          (if (k and 4) != 0: hi.z else: lo.z).float64))
+    for i in 0 .. 2:
+      var q = 0.0
+      q += m[i][0] * c.x
+      q += m[i][1] * c.y
+      q += m[i][2] * c.z
+      q += 0.0 * 1.0
+      mn[i] = min(mn[i], q)
+      mx[i] = max(mx[i], q)
+  (mn, mx)
+
+proc fitUnit(v, mn, size: DVec2): DVec2 =
+  ## translation(min) * scaling(size) * translation(0.5) * scaling(0.5) * v, as
+  ## vm multiplies it out: size * 0.5 * v + (size * 0.5 + min).
+  dvec2(size.x * 0.5 * v.x + (size.x * 0.5 + mn.x), size.y * 0.5 * v.y + (size.y * 0.5 + mn.y))
+
+proc edgeAlignedCircle(numSides: int, mn, mx: DVec2): seq[DVec2] =
+  let size = mx - mn
+  for i in 0 ..< numSides:
+    let angle = (i.float64 + 0.5) * 2 * PI / numSides.float64 - PI / 2
+    let a = PI / numSides.float64   # Half angle
+    let ca = cos(a)
+    result.add fitUnit(dvec2(cos(angle) / ca, sin(angle) / ca), mn, size)
+
+proc vertexAlignedCircle(numSides: int, mn, mx: DVec2): seq[DVec2] =
+  let size = mx - mn
+  for i in 0 ..< numSides:
+    let angle = i.float64 * 2 * PI / numSides.float64 - PI / 2
+    result.add fitUnit(dvec2(cos(angle), sin(angle)), mn, size)
+
+proc scalableCircle(precision: int, mn, mx: DVec2): seq[DVec2] =
+  ## CZG's grid-friendly circle: 12 corners, each pass clips every corner off
+  ## (twice the corners). A box that isn't square stretches the right and the
+  ## top half instead of scaling, so the corners stay on the grid.
+  var vertices = @[
+    dvec2(-0.25, 1.00), dvec2(-0.75, 0.75), dvec2(-1.00, 0.25), dvec2(-1.00, -0.25),
+    dvec2(-0.75, -0.75), dvec2(-0.25, -1.00), dvec2(0.25, -1.00), dvec2(0.75, -0.75),
+    dvec2(1.00, -0.25), dvec2(1.00, 0.25), dvec2(0.75, 0.75), dvec2(0.25, 1.00)]
+  for _ in 0 ..< precision:
+    let previous = vertices
+    vertices.setLen 0
+    let count = previous.len
+    for j in 0 ..< count:
+      let prev = previous[(j + count - 1) mod count]
+      let cur = previous[j]
+      let next = previous[(j + 1) mod count]
+      vertices.add prev + (cur - prev) * 0.75
+      vertices.add cur + (next - cur) * 0.25
+  let size = mx - mn
+  let minSize = min(size.x, size.y)
+  let offset = dvec2(max(size.x - size.y, 0.0), max(size.y - size.x, 0.0))
+  for v in vertices.mitems:
+    # scaling(square) * translation(0.5) * scaling(0.5) * v, as vm multiplies it out.
+    v = dvec2(minSize * 0.5 * v.x + minSize * 0.5, minSize * 0.5 * v.y + minSize * 0.5)
+    if v.x > minSize / 2: v = dvec2(v.x + offset.x, v.y)
+    if v.y > minSize / 2: v = dvec2(v.x, v.y + offset.y)
+    v = v + mn
+  vertices
+
+proc makeCircle(c: CircleShape, mn, mx: DVec2): seq[DVec2] =
+  case c.mode
+  of cmEdgeAligned: edgeAlignedCircle(c.sides, mn, mx)
+  of cmVertexAligned: vertexAlignedCircle(c.sides, mn, mx)
+  of cmScalable: scalableCircle(c.precision, mn, mx)
+
+proc verticesForWedges(outer: seq[DVec2], mn, mx: DVec2): seq[DVec2] =
+  ## The box is too thin for an inner circle: the wedges meet at four corners
+  ## (one if the box is square, two pairs otherwise); each outer corner goes
+  ## to the nearest (TrenchBroom's makeVerticesForWedges).
+  let offset = min(mx.x - mn.x, mx.y - mn.y) / 2
+  let corners = [dvec2(mn.x + offset, mn.y + offset), dvec2(mn.x + offset, mx.y - offset),
+                 dvec2(mx.x - offset, mn.y + offset), dvec2(mx.x - offset, mx.y - offset)]
+  for v in outer:
+    var best = corners[0]
+    for c in corners[1 .. ^1]:
+      if (v - c).lengthSq < (v - best).lengthSq: best = c
+    result.add best
+
+proc innerCircle(outer: seq[DVec2], thickness: float64, c: CircleShape,
+                 mn, mx: DVec2): (seq[DVec2], string) =
+  ## TrenchBroom's makeHollowCylinderInnerCircle: the scalable circle again,
+  ## thickness in from the box; the others each side moved thickness inward
+  ## and the moved sides crossed. An error text when two of them don't cross.
+  if mx.x - mn.x <= thickness * 2 or mx.y - mn.y <= thickness * 2:
+    return (verticesForWedges(outer, mn, mx), "")
+  if c.mode == cmScalable:
+    let delta = dvec2(thickness, thickness)
+    return (scalableCircle(c.precision, mn + delta, mx - delta), "")
+  let n = outer.len
+  var pts, dirs: seq[DVec2]
+  for i in 0 ..< n:
+    let p1 = outer[i]
+    let p2 = outer[(i + 1) mod n]
+    let d = (p2 - p1).normalize
+    pts.add p1 + dvec2(-d.y, d.x) * thickness
+    dirs.add d
+  var res: seq[DVec2]
+  for i in 0 ..< n:
+    let j = (i + n - 1) mod n
+    # vm::intersect_line_line(l1 = line j, l2 = line i): the distance along l1.
+    let det = dirs[i].x * dirs[j].y - dirs[j].x * dirs[i].y
+    if abs(det) < 1e-12: return (@[], "Failed to intersect lines")
+    let r = pts[i] - pts[j]
+    let t = (dirs[i].x * r.y - r.x * dirs[i].y) / det
+    res.add pts[j] + dirs[j] * t
+  (res, "")
+
+proc convexHull2(points: seq[DVec2], eps: float64): seq[DVec2] =
+  ## The corners of the points' convex hull, counter-clockwise. Points within
+  ## eps are one, and a corner within eps of the line between its neighbours
+  ## is left out, as TrenchBroom's Polyhedron treats points within its plane
+  ## epsilon of a face. Fewer than three when the points span no area.
+  var pts: seq[DVec2]
+  for p in points:
+    var dup = false
+    for q in pts:
+      if (p - q).length <= eps:
+        dup = true
+        break
+    if not dup: pts.add p
+  if pts.len < 3: return pts
+  # Andrew's monotone chain, exact: with a tolerance, noise in the x order
+  # (-2 sorting before -1.9999999999999998) made it drop a true corner.
+  pts.sort(proc(a, b: DVec2): int = (if a.x != b.x: cmp(a.x, b.x) else: cmp(a.y, b.y)))
+  proc turn(o, a, b: DVec2): float64 = (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+  var lower, upper: seq[DVec2]
+  for p in pts:
+    while lower.len >= 2 and turn(lower[^2], lower[^1], p) <= 0: lower.setLen lower.len - 1
+    lower.add p
+  for i in countdown(pts.high, 0):
+    let p = pts[i]
+    while upper.len >= 2 and turn(upper[^2], upper[^1], p) <= 0: upper.setLen upper.len - 1
+    upper.add p
+  result = lower[0 ..< lower.len - 1] & upper[0 ..< upper.len - 1]
+  # Then corners not more than eps outside the line between their neighbours go.
+  var k = 0
+  while result.len >= 3 and k < result.len:
+    let n = result.len
+    let (o, a, b) = (result[(k + n - 1) mod n], result[k], result[(k + 1) mod n])
+    let ob = b - o
+    let len = ob.length
+    if len > eps and ((a.x - o.x) * ob.y - (a.y - o.y) * ob.x) / len > eps: inc k
+    else:
+      result.delete k
+      k = 0
+
+type SolidPolys* = seq[seq[Vec3]]
+  ## One brush as its faces, each a polygon counter-clockwise seen from outside.
+
+proc cylinderSolids*(lo, hi: Vec3, axis: int, circle: CircleShape, hollow: bool,
+                     thickness: float64, fan = false): (seq[SolidPolys], string) =
+  ## The brushes of TrenchBroom's Cylinder shape filling lo..hi, around Oni's
+  ## axis (0 X, 1 Y, 2 Z): one brush, or with hollow one wedge per side, the
+  ## wall thickness thick. The text says why there are none (TrenchBroom's
+  ## error). Each brush is the prism over a convex polygon (TrenchBroom: the
+  ## hull of its corners), so its faces come straight from the corners, in
+  ## float64: solved from planes, a dense or flat cylinder's corners (closer
+  ## than solidFromPlanes' 0.1) would merge.
+  ## fan: a solid cylinder's two ends are triangle fans, one triangle per side
+  ## around the middle of the box (Blender's Triangle Fan cap fill), not one
+  ## face each. Still a brush: tools that rebuild a brush from its planes
+  ## (brushPlanes merges coplanar faces) make each end one face again.
+  let ax = tbAxis(axis)
+  let (mn3, mx3) = boundsXY(lo, hi, ax)
+  let (mn, mx) = (dvec2(mn3.x, mn3.y), dvec2(mx3.x, mx3.y))
+  proc oni(v: DVec2, z: float64): DVec3 = oniOfTb(fromXY(ax, dvec3(v.x, v.y, z)))
+  proc f32(v: DVec3): Vec3 = vec3(v.x.float32, v.y.float32, v.z.float32)
+  proc prism(corners: seq[DVec2], fan = false): SolidPolys =
+    ## The prism from mn3.z to mx3.z over the corners' hull; empty if it is flat.
+    ## TrenchBroom's computePlaneEpsilon: 0.0001, or a tenth of the corners'
+    ## largest extent times that.
+    var extent = mx3.z - mn3.z
+    for p in corners:
+      for q in corners: extent = max(extent, max(abs(p.x - q.x), abs(p.y - q.y)))
+    let ring = convexHull2(corners, max(extent / 10 * 0.0001, 0.0001))
+    if ring.len < 3 or mx3.z - mn3.z <= 0: return
+    var c2 = dvec2(0, 0)
+    for v in ring: c2 += v
+    c2 /= ring.len.float64
+    let centre = oni(c2, (mn3.z + mx3.z) / 2)
+    proc face(ps: seq[DVec3]): seq[Vec3] =
+      # The turns are rotations, so the hull's order holds; checked anyway.
+      var n = dvec3(0, 0, 0)
+      var c = dvec3(0, 0, 0)
+      for k in 0 ..< ps.len:
+        n += ps[k].cross(ps[(k + 1) mod ps.len])
+        c += ps[k]
+      c /= ps.len.float64
+      let flip = n.dot(c - centre) < 0
+      for k in 0 ..< ps.len: result.add f32(ps[if flip: ps.high - k else: k])
+    if fan:
+      let mid = (mn + mx) / 2
+      for z in [mn3.z, mx3.z]:
+        for k in 0 ..< ring.len:
+          result.add face(@[oni(mid, z), oni(ring[k], z), oni(ring[(k + 1) mod ring.len], z)])
+    else:
+      var bottom, top: seq[DVec3]
+      for k in countdown(ring.high, 0): bottom.add oni(ring[k], mn3.z)
+      for v in ring: top.add oni(v, mx3.z)
+      result.add face(bottom)
+      result.add face(top)
+    for k in 0 ..< ring.len:
+      let (p, q) = (ring[k], ring[(k + 1) mod ring.len])
+      result.add face(@[oni(p, mn3.z), oni(q, mn3.z), oni(q, mx3.z), oni(p, mx3.z)])
+  let outer = makeCircle(circle, mn, mx)
+  if not hollow:
+    let solid = prism(outer, fan)
+    if solid.len == 0: return (@[], "The box is flat: no cylinder fits in it")
+    return (@[solid], "")
+  let (inner, err) = innerCircle(outer, thickness, circle, mn, mx)
+  if err.len > 0: return (@[], err)
+  var solids: seq[SolidPolys]
+  let n = outer.len
+  for i in 0 ..< n:
+    let wedge = prism(@[outer[i], inner[i], outer[(i + 1) mod n], inner[(i + 1) mod n]])
+    if wedge.len == 0:
+      return (@[], "A wedge of the hollow cylinder is flat: try another thickness or number of sides")
+    solids.add wedge
+  (solids, "")
+
+proc addPolys*(g: Geometry, polys: SolidPolys, attr: FaceAttr,
+               densityOf: proc(tex: string): float32, group = 0'i32): int32 =
+  ## Adds a brush with these faces (each counter-clockwise from outside), all
+  ## textured as attr. Returns the new piece, or -1 if they can't close a solid.
+  if polys.len < 4: return -1
+  result = g.pieces.len.int32
+  g.pieces.add Piece(brush: true, group: group)
+  for poly in polys:
+    discard g.addPolygon(poly, attr, result, densityOf(attr.texture))
+  g.bump()
+
+proc addSurface*(g: Geometry, poly: seq[Vec3], attr: FaceAttr,
+                 densityOf: proc(tex: string): float32): int32 =
+  ## Adds one face (counter-clockwise from its front) as a piece of its own
+  ## that isn't a brush, as imported level faces are. Returns the new piece.
+  if poly.len < 3: return -1
+  result = g.pieces.len.int32
+  g.pieces.add Piece(brush: false)
+  discard g.addPolygon(poly, attr, result, densityOf(attr.texture))
+  g.bump()
+
+type StairsShape* = object
+  ## Stairs as Oni needs them, as Bungie built theirs (level 1's warehouse):
+  ## characters can't climb a step. Any vertical face they collide with stops
+  ## them however low it is (BFW_Physics pushes the velocity back off every
+  ## face plane the sphere tree touches), and nothing lifts them over it; the
+  ## floor finder (Oni_Character.c FindGroundCollision) only moves them onto
+  ## floors under their feet. So they walk up a ramp from the bottom of the
+  ## first riser, and the steps are only seen: their treads, risers and backs
+  ## don't collide with characters (objects still land on them).
+  ## The ramp reaches the top RampTop before the end and a flat cap carries on
+  ## from there: a wall under the top edge (a landing's front) caught the feet
+  ## at a 32° ramp ending on the edge (tested in the game), the feet sphere
+  ## (radius 4) meeting the edge while they were still below it.
+  steps*: seq[SolidPolys]      ## One column brush per step, from the bottom to its tread.
+  stepFlags*: seq[seq[uint32]] ## Flags each step face gets on top of the new faces' own.
+  walk*: seq[seq[Vec3]]        ## The ramp, then the cap; counter-clockwise from above.
+  walkFlags*: seq[uint32]
+  tooSteep*: bool              ## The ramp would be no floor: solid steps, no ramp.
+
+const
+  RampTop* = 4'f32
+    ## The radius of player characters' lowest collision sphere (AI ones: 3).
+  StepFlags* = gfNoCharacterCollision
+  RampFlags* = gfStairs or gfInvisible or gfNoObjectCollision
+    ## Stairs: OniSplit keeps the ramp out of the AI grids' walls and takes
+    ## character collision from low faces just above it (the game ignores
+    ## the flag). Invisible: drawn by the steps. No object collision: weapons
+    ## and objects fall onto the treads instead.
+  CapFlags* = gfInvisible or gfNoObjectCollision
+  MinRampNormalY* = 0.51'f32
+    ## Characters stand on faces whose normal points up more than 0.5
+    ## (ONcMinFloorNormalY, 60°); anything steeper is a wall to them. In the
+    ## game a 59° ramp (0.514) was climbed, slowly: running speed along the
+    ## climb times the cosine squared.
+
+proc stairsShape*(lo, hi: Vec3, steps, along: int, up: bool): StairsShape =
+  ## steps column brushes filling lo..hi, climbing along axis along (0 X,
+  ## 2 Z) toward + when up, and the faces characters walk on.
+  let n = clamp(steps, 1, 64)
+  let len = hi[along] - lo[along]
+  let h = hi.y - lo.y
+  let side = 2 - along
+  for i in 0 ..< n:
+    var l = lo
+    var u = hi
+    u.y = lo.y + h * (i + 1).float32 / n.float32
+    if up:
+      l[along] = lo[along] + len * i.float32 / n.float32
+      u[along] = lo[along] + len * (i + 1).float32 / n.float32
+    else:
+      l[along] = hi[along] - len * (i + 1).float32 / n.float32
+      u[along] = hi[along] - len * i.float32 / n.float32
+    var polys: SolidPolys
+    var flags: seq[uint32]
+    for (_, poly) in solidFromPlanes(boxPlanes(l, u)):
+      var nn = vec3(0, 0, 0)
+      for k in 0 ..< poly.len: nn += poly[k].cross(poly[(k + 1) mod poly.len])
+      # The tread, the riser and the back; the sides and the bottom stay solid.
+      let f = if nn.y > 0.5 * nn.length or abs(nn[along]) > 0.5 * nn.length: StepFlags else: 0'u32
+      polys.add poly
+      flags.add f
+    result.steps.add polys
+    result.stepFlags.add flags
+  let flat = min(RampTop, len / 2)
+  if (len - flat) / sqrt((len - flat) ^ 2 + h ^ 2) < MinRampNormalY:
+    # Too steep to walk: steps characters collide with (they can jump them).
+    result.tooSteep = true
+    for f in result.stepFlags.mitems:
+      for x in f.mitems: x = 0
+    return
+  let (s, e) = if up: (lo[along], hi[along]) else: (hi[along], lo[along])
+  let m = if up: e - flat else: e + flat
+  proc at(a, c, y: float32): Vec3 =
+    result[along] = a
+    result[side] = c
+    result.y = y
+  proc upward(q: seq[Vec3]): seq[Vec3] =
+    result = q
+    if (q[1] - q[0]).cross(q[2] - q[0]).y < 0: result.reverse
+  result.walk.add upward(@[at(s, lo[side], lo.y), at(s, hi[side], lo.y), at(m, hi[side], hi.y), at(m, lo[side], hi.y)])
+  result.walk.add upward(@[at(m, lo[side], hi.y), at(m, hi[side], hi.y), at(e, hi[side], hi.y), at(e, lo[side], hi.y)])
+  result.walkFlags = @[RampFlags, CapFlags]
 
 proc brushPlanes*(g: Geometry, faces: seq[int]): (seq[Plane], seq[FaceAttr]) =
   ## Planes of a brush piece (one per face, coplanar faces merged).
@@ -767,7 +1301,7 @@ proc clipPieces*(g: Geometry, pieces: HashSet[int32], pl: Plane, side: Side,
           var attr = attrOf(like)
           attr.frame = g.texFrame(like, densityOf(like.texture))
           var f = Face(texture: attr.texture, flags: attr.flags, scriptId: attr.scriptId,
-                       untint: attr.untint, objectId: like.objectId, piece: target)
+                       untint: attr.untint, light: attr.light, objectId: like.objectId, piece: target)
           for p in poly:
             f.verts.add g.points.len.int32
             g.points.add p
@@ -1105,7 +1639,7 @@ proc subtractSurfaces*(g: Geometry, faces: seq[int], subtrahends: seq[int32],
         var attr = attrOf(src)
         attr.frame = g.texFrame(src, densityOf(src.texture))
         var f = Face(texture: attr.texture, flags: attr.flags, scriptId: attr.scriptId,
-                     untint: attr.untint, objectId: -1, piece: piece)
+                     untint: attr.untint, light: attr.light, objectId: -1, piece: piece)
         for k in countdown(cell.high, 0):
           f.verts.add g.points.len.int32
           g.points.add cell[k]
@@ -1169,27 +1703,77 @@ proc uniquePoints*(pts: seq[Vec3]): seq[Vec3] =
 proc hullPlanes*(points: seq[Vec3]): seq[Plane] =
   ## Planes of the convex hull of the points (every plane through three of
   ## them with all of them behind it). Empty when they span no volume.
+  ## Corners are float32, so ones that should line up are a few 1e-5 off
+  ## (-74.6249771 for -74.625). Three corners on one long edge then still
+  ## make a triangle, whose plane can face any way around that edge and still
+  ## pass the Eps test: so a triangle has to stand at least Eps off its longest
+  ## side. Even then one face gives many planes, a little tilted against each
+  ## other and touching different corners of it (d and the angle can't tell
+  ## them apart: far from the origin a tiny tilt moves d a lot, and on a thin
+  ## face the noise tilts one by a degree). Two faces of a convex solid share
+  ## at most an edge, so planes facing the same way that share three corners
+  ## off one line are one face: it takes the plane touching the most corners,
+  ## then the one through the largest triangle (the one the noise tilts least).
   let pts = uniquePoints(points)
   if pts.len < 4 or pts.len > 400: return
+  type Cand = object
+    pl: Plane
+    area: float32
+    on: seq[int]
+  var cands: seq[Cand]
+  var byCorners: Table[seq[int], int]
   for i in 0 ..< pts.len:
     for j in i + 1 ..< pts.len:
       for k in j + 1 ..< pts.len:
         let n0 = (pts[j] - pts[i]).cross(pts[k] - pts[i])
-        if n0.length < 1e-4: continue
-        var pl = plane(n0.normalize, pts[i])
+        let longest = max((pts[j] - pts[i]).length,
+                          max((pts[k] - pts[i]).length, (pts[k] - pts[j]).length))
+        let area = n0.length
+        if area < Eps * longest: continue
+        var pl = plane(n0 / area, pts[i])
         var front, back = 0
-        for p in pts:
+        var on: seq[int]
+        for m, p in pts:
           let d = pl.dist(p)
           if d > Eps: inc front
           elif d < -Eps: inc back
+          else: on.add m
         if front > 0 and back > 0: continue
         if front > 0: pl = pl.flipped
-        var dup = false
-        for q in result:
-          if q.n.dot(pl.n) > 0.9999 and abs(q.d - pl.d) < Eps:
-            dup = true
-            break
-        if not dup: result.add pl
+        let c = byCorners.getOrDefault(on, -1)
+        if c < 0:
+          byCorners[on] = cands.len
+          cands.add Cand(pl: pl, area: area, on: on)
+        elif area > cands[c].area:
+          cands[c].pl = pl
+          cands[c].area = area
+  cands.sort(proc(a, b: Cand): int =
+    if a.on.len != b.on.len: cmp(b.on.len, a.on.len) else: cmp(b.area, a.area))
+  proc sharesTriangle(a, b: seq[int]): bool =
+    ## Three of the corners both touch, standing at least Eps off one line.
+    var common: seq[Vec3]
+    for m in a:
+      if m in b: common.add pts[m]
+    if common.len < 3: return false
+    var far = 1
+    for k in 2 ..< common.len:
+      if (common[k] - common[0]).length > (common[far] - common[0]).length: far = k
+    let axis = common[far] - common[0]
+    let len = axis.length
+    if len < Eps: return false
+    for p in common:
+      if (p - common[0]).cross(axis).length / len >= Eps: return true
+    false
+  var kept: seq[Cand]
+  for c in cands:
+    var dup = false
+    for q in kept:
+      if q.pl.n.dot(c.pl.n) > 0.999 and sharesTriangle(q.on, c.on):
+        dup = true
+        break
+    if not dup:
+      kept.add c
+      result.add c.pl
   if solidFromPlanes(result).len < 4: result.setLen 0
 
 # --- rebuilding brushes, keeping their texturing ------------------------------------------
@@ -1301,6 +1885,202 @@ proc wrapUVMap*(m: UVMap, src, dst: Plane): UVMap =
   result.e1 = rotateAbout(m.e1, u, c, s)
   result.e2 = rotateAbout(m.e2, u, c, s)
 
+proc moved*(m: UVMap, d: Vec3): UVMap =
+  ## The map carried along by d: the texture rides with it.
+  result = m
+  result.p0 = m.p0 + d
+
+proc moved*(pl: Plane, d: Vec3): Plane = Plane(n: pl.n, d: pl.d + pl.n.dot(d))
+
+proc turned*(m: UVMap, axis, pivot: Vec3, c, s: float32): UVMap =
+  ## The map turned in its plane about pivot (axis: the unit normal) by the
+  ## angle with cosine c, sine s: the texture turns with it.
+  result = m
+  result.p0 = pivot + rotateAbout(m.p0 - pivot, axis, c, s)
+  result.e1 = rotateAbout(m.e1, axis, c, s)
+  result.e2 = rotateAbout(m.e2, axis, c, s)
+
+proc gradients*(m: UVMap): (Vec3, Vec3) =
+  ## The in-plane vectors gu, gv with uv(p) = uv0 + (gu·(p-p0), gv·(p-p0)).
+  let (a11, a12, a22) = (m.e1.dot(m.e1), m.e1.dot(m.e2), m.e2.dot(m.e2))
+  let det = a11 * a22 - a12 * a12
+  if abs(det) < 1e-9: return
+  let f1 = (m.e1 * a22 - m.e2 * a12) / det
+  let f2 = (m.e2 * a11 - m.e1 * a12) / det
+  (f1 * m.d1.x + f2 * m.d2.x, f1 * m.d1.y + f2 * m.d2.y)
+
+proc projectUVMap*(m: UVMap, src, dst: Plane, at: Vec3): UVMap =
+  ## TrenchBroom's projection wrap (plain Alt+click, BrushFace::
+  ## copyUvCoordSystemFromFace with ParallelUvCoordSystem::
+  ## updateNormalWithProjection): the map onto a face at an angle keeps its
+  ## scale and turns only in 90° steps, the cube side of the texture axes
+  ## closest to the new face, then shifts so the texture meets the source's
+  ## along the line the two planes share, at the point of it nearest at (the
+  ## new face's center, as in TB). Parallel or opposite planes: m as is.
+  let axis = src.n.cross(dst.n)
+  let s = axis.length
+  if not m.ok or s < 1e-4: return m
+  let (gu, gv) = m.gradients
+  if gu.length < 1e-9 or gv.length < 1e-9: return m
+  # The texture axes' normal, made to point the source's way, so the chosen
+  # turn folds the texture over onto the new face (TB picks by the same dot).
+  let side = (if gu.cross(gv).dot(src.n) < 0: -1'f32 else: 1'f32)
+  var cands = @[(gu, gv)]
+  for ax in [gu.normalize, gv.normalize]:
+    for sn in [1'f32, -1'f32]:
+      cands.add (rotateAbout(gu, ax, 0, sn), rotateAbout(gv, ax, 0, sn))
+  var best = 0
+  var bestDot = -2'f32
+  for i, (u, v) in cands:
+    let d = (u.cross(v).normalize * side).dot(dst.n)
+    if d > bestDot:
+      bestDot = d
+      best = i
+  let (nu, nv) = cands[best]
+  # A point on both planes, then the one on that line nearest at: there the
+  # new map shows what the old one does.
+  let u = axis / s
+  let q = (dst.n.cross(axis) * src.d + axis.cross(src.n) * dst.d) / (s * s)
+  let r = q + u * (at - q).dot(u)
+  let want = m.mapUV(r)
+  # An orthonormal basis of the new plane for the map's edges.
+  let t1 = u
+  let t2 = dst.n.cross(t1)
+  result = m
+  result.n = dst.n
+  result.p0 = r
+  result.e1 = t1
+  result.e2 = t2
+  result.uv0 = want
+  result.d1 = vec2(nu.dot(t1), nv.dot(t1))
+  result.d2 = vec2(nu.dot(t2), nv.dot(t2))
+
+proc segDist(a0, a1, b0, b1: Vec3): float32 =
+  ## Shortest distance between segments a0-a1 and b0-b1.
+  let (d1, d2, r) = (a1 - a0, b1 - b0, a0 - b0)
+  let (aa, ee, ff) = (d1.dot(d1), d2.dot(d2), d2.dot(r))
+  var s, t: float32
+  if aa < 1e-12 and ee < 1e-12: return r.length
+  if aa < 1e-12:
+    t = clamp(ff / ee, 0, 1)
+  else:
+    let c = d1.dot(r)
+    if ee < 1e-12:
+      s = clamp(-c / aa, 0, 1)
+    else:
+      let b = d1.dot(d2)
+      let den = aa * ee - b * b
+      s = (if den > 1e-12: clamp((b * ff - c * ee) / den, 0, 1) else: 0)
+      t = (b * s + ff) / ee
+      if t < 0:
+        t = 0
+        s = clamp(-c / aa, 0, 1)
+      elif t > 1:
+        t = 1
+        s = clamp((b - c) / aa, 0, 1)
+  ((a0 + d1 * s) - (b0 + d2 * t)).length
+
+proc facesTouch*(g: Geometry, a, b: Face, eps = 0.02'f32): bool =
+  ## The two faces meet: an edge of one comes within eps of an edge of the other.
+  for i in 0 ..< a.verts.len:
+    let (a0, a1) = (g.points[a.verts[i]], g.points[a.verts[(i + 1) mod a.verts.len]])
+    for j in 0 ..< b.verts.len:
+      let (b0, b1) = (g.points[b.verts[j]], g.points[b.verts[(j + 1) mod b.verts.len]])
+      if segDist(a0, a1, b0, b1) <= eps: return true
+
+proc sharedEdge*(g: Geometry, a, b: Face, eps = 0.02'f32): (bool, Vec3, Vec3) =
+  ## Where an edge of a runs along an edge of b (both ends of b's within eps of
+  ## a's line, overlapping by more than eps): the ends of the longest such stretch.
+  var best = eps
+  for i in 0 ..< a.verts.len:
+    let a0 = g.points[a.verts[i]]
+    let ea = g.points[a.verts[(i + 1) mod a.verts.len]] - a0
+    let la = ea.length
+    if la <= eps: continue
+    let u = ea / la
+    for j in 0 ..< b.verts.len:
+      let d0 = g.points[b.verts[j]] - a0
+      let d1 = g.points[b.verts[(j + 1) mod b.verts.len]] - a0
+      if (d0 - u * d0.dot(u)).length > eps or (d1 - u * d1.dot(u)).length > eps: continue
+      let lo = max(0'f32, min(d0.dot(u), d1.dot(u)))
+      let hi = min(la, max(d0.dot(u), d1.dot(u)))
+      if hi - lo > best:
+        best = hi - lo
+        result = (true, a0 + u * lo, a0 + u * hi)
+
+proc edgeOutward*(g: Geometry, f: Face, p, q: Vec3): Vec3 =
+  ## The unit direction in f's plane across its edge p-q, away from f (zero
+  ## for a degenerate edge).
+  let o = (q - p).cross(g.normal(f))
+  if o.length < 1e-6: return
+  result = o.normalize
+  if result.dot((p + q) * 0.5'f32 - g.center(f)) < 0: result = -result
+
+proc oppositeEntry*(g: Geometry, f: Face, p, q: Vec3): Vec3 =
+  ## Straight into f over its far side from the edge p-q (unit, in f's plane).
+  ## On a quad that is the edge touching
+  ## neither p nor q; on a triangle only an edge as long as p-q (a slice of a
+  ## fan), not the long side of a triangulated rectangle; on more corners the
+  ## edge facing most away. Zero when there's no such edge.
+  let n = f.verts.len
+  if n < 3: return
+  let exitLen = (q - p).length
+  let o = g.edgeOutward(f, p, q)
+  var best = -0.01'f32
+  for k in 0 ..< n:
+    let (a, b) = (g.points[f.verts[k]], g.points[f.verts[(k + 1) mod n]])
+    let len = (b - a).length
+    if len < 0.02: continue
+    let touches = min([(a - p).length, (a - q).length, (b - p).length, (b - q).length]) < 0.02
+    if n == 4 and touches: continue
+    if n == 3 and abs(len - exitLen) > 0.02'f32 * exitLen: continue
+    let e = g.edgeOutward(f, a, b)
+    if e.length > 0.5 and e.dot(o) < best:
+      best = e.dot(o)
+      result = -e
+
+proc stripThrough*(g: Geometry, f: Face, p, q: Vec3): Vec3 =
+  ## The way a strip of faces runs through f from its edge p-q (unit, in f's
+  ## plane): halfway between straight in over that edge and straight out over
+  ## the far side (oppositeEntry), which on a slice of a ring is along its
+  ## chord; straight in when f has no far side.
+  let inward = -g.edgeOutward(f, p, q)
+  let outFar = -g.oppositeEntry(f, p, q)
+  let d = inward + outFar
+  if outFar.length < 0.5 or d.length < 1e-3: inward else: d.normalize
+
+proc turnAngle(a, b, n: Vec3): float32 =
+  ## The angle from a to b about the unit n; none from 90° up (that sharp a
+  ## turn is a corner of a grid of faces, not a curve) or when either is missing.
+  if a.length < 1e-3 or b.length < 1e-3: return 0
+  let (u, v) = (a.normalize, b.normalize)
+  let c = u.dot(v)
+  if c <= 0.01: return 0
+  arctan2(n.dot(u.cross(v)), c)
+
+proc wrapAcross*(g: Geometry, m: UVMap, sf, tf: Face, p, q, dir: Vec3): (UVMap, Vec3) =
+  ## Alt+Shift+drag from face sf (alignment m, the strip running dir through
+  ## it, zero when not known) on to tf over their shared edge p-q, so the
+  ## texture follows a curve: m turned in sf's plane about the edge's middle
+  ## by as much as the strip turns, from its way through sf to the edge and
+  ## from the edge to its way through tf (stripThrough); on a ring that keeps
+  ## a border of the texture on the same side all round. Gives that map (still
+  ## on sf's plane: wrapUVMap folds it onto tf) and the way through tf. The
+  ## inner edge of a triangulated flat piece turns nothing.
+  let (sp, dp) = (g.facePlane(sf), g.facePlane(tf))
+  if sf.piece == tf.piece and min(sf.verts.len, tf.verts.len) == 3 and
+     sp.n.dot(dp.n) > 0.999 and abs(sp.d - dp.d) < 0.05:
+    return (m, dir)
+  let (n, n2) = (g.normal(sf), g.normal(tf))
+  var d0 = if dir.length > 0.5: dir else: -g.stripThrough(sf, p, q)
+  d0 = d0 - n * d0.dot(n)
+  let d1 = g.stripThrough(tf, p, q)
+  # The second half is about tf's normal; the fold onto tf's plane carries a
+  # turn about sf's normal into the same turn about tf's, so the two add up.
+  let a = turnAngle(d0, g.edgeOutward(sf, p, q), n) + turnAngle(-g.edgeOutward(tf, p, q), d1, n2)
+  result = (m, d1)
+  if abs(a) > 1e-6: result[0] = m.turned(n, (p + q) * 0.5'f32, cos(a), sin(a))
+
 proc pieceUVMaps*(g: Geometry, faces: seq[int]): seq[UVMap] =
   for fi in faces: result.add g.uvMapOf(g.faces[fi])
 
@@ -1332,7 +2112,7 @@ proc replacePiece*(g: Geometry, pc: int32, planes: seq[Plane], maps: seq[UVMap],
     let k = bestMap(maps, planes[i].n)
     let m = if k >= 0: maps[k] else: UVMap(attr: fallback)
     var f = Face(texture: m.attr.texture, flags: m.attr.flags, scriptId: m.attr.scriptId,
-                 untint: m.attr.untint, objectId: -1, piece: pc)
+                 untint: m.attr.untint, light: m.attr.light, objectId: -1, piece: pc)
     for p in poly:
       f.verts.add g.points.len.int32
       g.points.add p
@@ -1425,7 +2205,7 @@ proc hullLike*(g: Geometry, points: seq[Vec3], src: seq[int], densityOf: proc(te
         if d < bestD: (best, bestD) = (k, d)
     let attr = looks[best]
     var f = Face(texture: attr.texture, flags: attr.flags, scriptId: attr.scriptId,
-                 untint: attr.untint, objectId: -1, piece: pc)
+                 untint: attr.untint, light: attr.light, objectId: -1, piece: pc)
     for p in poly:
       f.verts.add g.points.len.int32
       g.points.add p
@@ -1643,7 +2423,7 @@ proc extendFace*(g: Geometry, fi: int, p, q, along: Vec3): int =
     let next = (k + 1) mod f.verts.len
     if pkey(g.points[f.verts[k]]) != pkey(p) or pkey(g.points[f.verts[next]]) != pkey(q): continue
     let map = g.uvMapOf(f)
-    var n = Face(texture: f.texture, flags: f.flags, scriptId: f.scriptId, untint: f.untint,
+    var n = Face(texture: f.texture, flags: f.flags, scriptId: f.scriptId, untint: f.untint, light: f.light,
                  objectId: f.objectId, piece: f.piece)
     let far = g.points.len.int32
     g.points.add q + along
@@ -1769,7 +2549,8 @@ proc joinFaces*(g: Geometry, faces: seq[int]): seq[int] =
       for i in 0 ..< parts.len:
         for j in i + 1 ..< parts.len:
           let (fa, fb) = (g.faces[parts[i].members[0]], g.faces[parts[j].members[0]])
-          if fa.flags != fb.flags or fa.scriptId != fb.scriptId or fa.untint != fb.untint: continue
+          if fa.flags != fb.flags or fa.scriptId != fb.scriptId or fa.untint != fb.untint or
+             fa.light != fb.light: continue
           let pts = joinedOutline(parts[i].pts, parts[j].pts, n)
           if pts.len == 0: continue
           parts[i].pts = pts

@@ -15,7 +15,9 @@ type
   AnimMode* = enum amNone, amPulse, amFlicker
   AnimInterp* = enum aiSmooth, aiLinear, aiStep
 
-const MaxAnimSeed* = 999999
+const
+  MaxAnimSeed* = 999999
+  DefaultEmitRadius* = 100'f32     ## A face's Emissive radius when it's first turned on.
 
 type
 
@@ -51,6 +53,15 @@ type
     corner*: int32
     anim*: CornerAnim
 
+  FaceLight* = object
+    ## A face's own light settings (Face tab). FaceLight() = none.
+    unlit*: float32                  ## 0..1: how far the whole face ignores its shading, on top
+                                     ## of each corner's own unlit factor (unlitAt).
+    emissive*: bool                  ## The bake lights its surroundings from its corners
+                                     ## (lighting.nim emissiveLights); not the face itself.
+    emitColor*: array[3, uint8]      ## The light it gives, 0..255, shared by its corners.
+    emitRadius*: float32             ## How far that light reaches from each corner.
+
   Face* = object
     verts*: seq[int32]               ## Indices into Geometry.points, in order.
     uvs*: seq[Vec2]
@@ -60,6 +71,7 @@ type
     texture*: string                 ## Name without the TXMP prefix, e.g. WH_INTWALL.
     untint*: array[3, uint8]         ## 255 minus the face's tint per channel (use tint and
                                      ## tint=), so a zeroed Face is untinted (white).
+    light*: FaceLight
     flags*: uint32                   ## Gunk flags (authorable ones; see AuthorFlags).
     scriptId*: int32                 ## 0 = none. Used by env_show and friends.
     objectId*: int32                 ## -1, or object type << 24 | object id: geometry
@@ -138,7 +150,9 @@ const
     ("No occlusion", gfNoOcclusion,
      "Doesn't block sight: AI can see through it and it doesn't hide geometry behind it."),
     ("Stairs", gfStairs,
-     "Stair ramp characters walk on. Usually an invisible slope over the visible steps."),
+     "Marks a stair ramp (the Stairs shape sets it). The game never reads it: characters walk on " &
+     "any colliding slope up to 60°. At Build, OniSplit keeps it out of the AI grid's walls and " &
+     "takes character collision from vertical strips up to 4 high just above it."),
     ("Danger", gfDanger,
      "Marks a hazard (pits, fire, lasers). AI pathfinding avoids the area."),
     ("Impassable", gfImpassable,
@@ -537,11 +551,16 @@ proc tinted*(c, tint: array[3, uint8]): array[3, uint8] =
   ## Light c on a surface of color tint (channel times channel, 255 = 1).
   for i in 0 .. 2: result[i] = uint8((c[i].int * tint[i].int + 127) div 255)
 
+proc unlitAt*(f: Face, k: int): float32 =
+  ## Corner k's unlit factor as shown and built: its own, compounded with the
+  ## face's (0.5 and 0.5 make 0.75; either at 1 makes 1).
+  1 - (1 - clamp(f.light.unlit, 0, 1)) * (1 - clamp(f.animAt(k).unlit, 0, 1))
+
 proc shownColor*(f: Face, k: int): array[4, uint8] =
   ## The corner's color as the views draw it and Build writes it: its baked
-  ## color with its unlit factor applied, then the face's tint.
+  ## color with its unlit factor (and the face's) applied, then the face's tint.
   result = f.colors[k]
-  let u = f.animAt(k).unlit
+  let u = f.unlitAt(k)
   var c = [result[0], result[1], result[2]]
   if u > 0: c = unlitColor(c, c, u)
   if f.tinted: c = tinted(c, f.tint)
@@ -612,7 +631,7 @@ proc animEnd*(f: Face, k: int, color: array[3, uint8]): array[3, uint8] =
   ## An animation's other end (color) for corner k as shown and built: with
   ## the corner's unlit factor and the face's tint, like shownColor.
   let baked = [f.colors[k][0], f.colors[k][1], f.colors[k][2]]
-  result = unlitColor(color, baked, f.animAt(k).unlit)
+  result = unlitColor(color, baked, f.unlitAt(k))
   if f.tinted: result = tinted(result, f.tint)
 
 proc liveColor*(f: Face, k: int, seconds: float32): array[4, uint8] =
@@ -674,6 +693,10 @@ proc save*(g: Geometry, path: string) =
         if m.mode == amNone and not m.manual and m.unlit <= 0: an.add newJNull()
         else: an.add animJson(m)
       fj["a"] = an
+    if f.light != FaceLight():
+      let l = f.light
+      fj["fl"] = %*[l.unlit, (if l.emissive: 1 else: 0),
+                    (l.emitColor[0].int shl 16) or (l.emitColor[1].int shl 8) or l.emitColor[2].int, l.emitRadius]
     if f.lightAnims.len > 0:
       var la = newJArray()
       for l in f.lightAnims: la.add %*[l.corner, animJson(l.anim)]
@@ -688,6 +711,40 @@ proc save*(g: Geometry, path: string) =
   let tmp = path & ".tmp"
   writeFile(tmp, $j)
   moveFile(tmp, path)
+
+proc dropRepeatedBrushFaces*(g: Geometry): int =
+  ## A brush face lying a second time on the same corners, facing the same way,
+  ## goes; the first one stays. CSG made such pairs before solidFromPlanes kept
+  ## one face per side (2026-11-26): the copy drew over the face and a texture
+  ## copy only reached one of the two. Piece numbers stay as they are.
+  var byPiece = newSeq[seq[int]](g.pieces.len)
+  for i, f in g.faces:
+    if f.piece >= 0 and f.piece < g.pieces.len and g.pieces[f.piece].brush and
+       f.objectId == -1 and f.verts.len >= 3:
+      byPiece[f.piece].add i
+  var gone: HashSet[int]
+  for fs in byPiece:
+    for x in 0 ..< fs.len:
+      if fs[x] in gone: continue
+      let a = g.faces[fs[x]]
+      let na = g.normal(a)
+      for y in x + 1 ..< fs.len:
+        if fs[y] in gone: continue
+        let b = g.faces[fs[y]]
+        if b.verts.len != a.verts.len or g.normal(b).dot(na) < 0.999: continue
+        var same = true
+        for vb in b.verts:
+          if not a.verts.anyIt((g.points[it] - g.points[vb]).length < 0.01):
+            same = false
+            break
+        if same: gone.incl fs[y]
+  if gone.len == 0: return
+  var keep: seq[Face]
+  for i, f in g.faces:
+    if i notin gone: keep.add f
+  g.faces = keep
+  g.compact(keepPieces = true)
+  gone.len
 
 proc loadGeometry*(path: string): Geometry =
   let j = parseFile(path)
@@ -706,6 +763,13 @@ proc loadGeometry*(path: string): Geometry =
     if fj.hasKey("ti"):
       let t = fj["ti"].getInt
       f.tint = [uint8((t shr 16) and 255), uint8((t shr 8) and 255), uint8(t and 255)]
+    if fj.hasKey("fl"):
+      let e = fj["fl"].getElems
+      if e.len >= 4:
+        let c = e[2].getInt
+        f.light = FaceLight(unlit: clamp(e[0].getFloat, 0, 1).float32, emissive: e[1].getInt != 0,
+                            emitColor: [uint8((c shr 16) and 255), uint8((c shr 8) and 255), uint8(c and 255)],
+                            emitRadius: max(e[3].getFloat, 0).float32)
     for v in fj["v"].getElems: f.verts.add v.getInt.int32
     let uv = fj["uv"].getElems
     var k = 0
@@ -738,6 +802,7 @@ proc loadGeometry*(path: string): Geometry =
     result.faces.add f
   for pj in j["pieces"].getElems:
     result.pieces.add Piece(brush: pj{"b"}.getBool, group: pj{"g"}.getInt.int32)
+  discard result.dropRepeatedBrushFaces()
 
 proc clone*(g: Geometry): Geometry =
   Geometry(points: g.points, faces: g.faces, pieces: g.pieces, version: g.version)
@@ -840,6 +905,35 @@ proc faceProblems*(g: Geometry): seq[FaceProblem] =
         text: &"is {farDist:.2f} off the plane of the rest of the face (the face is bent)")
     if concave >= 0:
       result.add FaceProblem(severity: sevWarning, face: fi, corner: concave, text: "dents inwards (the face is concave here)")
+
+type ClampAxes* = tuple[u, v: bool]   ## A texture that doesn't repeat (TXMP DisableUWrap/VWrap).
+
+proc fitClampedUvs*(g: Geometry, clamped: Table[string, ClampAxes]): seq[int] =
+  ## Moves each face's UVs by whole repeats, along every axis its texture
+  ## doesn't repeat on in the game (keys: upper-case texture names), so they
+  ## start in 0..1: the same picture where textures repeat (Catwalk's views),
+  ## and the one the game shows instead of the edge pixels stretched (U -4..-3
+  ## on a level 0 menu tile showed one column of it, 2026-11-24). Returns the
+  ## faces that still reach past 0..1 (spanning more than one repeat, or
+  ## across a repeat's edge), which the game can't show as the views do.
+  const Tol = 1e-3'f32
+  for fi, f in g.faces.mpairs:
+    if f.uvs.len == 0: continue
+    let key = f.texture.toUpperAscii
+    if key notin clamped: continue
+    let axes = clamped[key]
+    var fits = true
+    for axis in 0 .. 1:
+      if not (if axis == 0: axes.u else: axes.v): continue
+      var lo, hi = f.uvs[0][axis]
+      for uv in f.uvs:
+        lo = min(lo, uv[axis])
+        hi = max(hi, uv[axis])
+      let shift = -floor(lo + Tol)
+      if shift != 0:
+        for uv in f.uvs.mitems: uv[axis] = uv[axis] + shift
+      if lo + shift < -Tol or hi + shift > 1 + Tol: fits = false
+    if not fits: result.add fi
 
 proc faceRef*(fp: FaceProblem): string =
   ## How build logs and the Issues list name the face; parseFaceRef reads it back.

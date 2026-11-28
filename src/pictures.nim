@@ -115,6 +115,61 @@ proc writeTga*(path: string, img: TgaImage) =
   createDir(path.parentDir)
   writeFile(path, s)
 
+proc txmpDataSize*(w, h, format: int): int =
+  ## Bytes of a TXMP's first mipmap in the .raw; -1 for a format Catwalk
+  ## doesn't read. Formats (TXMP +0x90): 0 BGRA4444, 1 BGR555, 2 BGRA5551,
+  ## 7 RGBA, 8 BGRX, 9 DXT1.
+  case format
+  of 0, 1, 2: w * h * 2
+  of 7, 8: w * h * 4
+  of 9: max(w, 4) * max(h, 4) div 2
+  else: -1
+
+proc decodeTxmp*(data: string, w, h, format: int): TgaImage =
+  ## A TXMP's pixels (top row first, txmpDataSize bytes) as RGBA, the way
+  ## OniSplit's -extract:tga gives them (checked pixel for pixel in level 0).
+  result = TgaImage(width: w, height: h, rgba: newSeq[uint8](w * h * 4))
+  proc u16(at: int): int = data[at].uint8.int or data[at + 1].uint8.int shl 8
+  for p in 0 ..< (if format == 9: 0 else: w * h):
+    var c: array[4, int]
+    case format
+    of 0:
+      let v = u16(p * 2)
+      c = [(v shr 8 and 15) shl 4, (v shr 4 and 15) shl 4, (v and 15) shl 4, (v shr 12) shl 4]
+    of 1, 2:
+      let v = u16(p * 2)
+      c = [(v shr 10 and 31) shl 3, (v shr 5 and 31) shl 3, (v and 31) shl 3,
+           if format == 1 or (v and 0x8000) != 0: 255 else: 0]
+    of 7: c = [data[p * 4].int, data[p * 4 + 1].int, data[p * 4 + 2].int, data[p * 4 + 3].int]
+    else: c = [data[p * 4 + 2].int, data[p * 4 + 1].int, data[p * 4].int, 255]
+    for i in 0 .. 3: result.rgba[p * 4 + i] = uint8(c[i])
+  if format == 9:
+    # 4x4 blocks: two 565 colors, then 2 bits a pixel.
+    proc rgb565(v: int): array[4, int] = [(v shr 11 and 31) shl 3, (v shr 5 and 63) shl 2, (v and 31) shl 3, 255]
+    var at = 0
+    for by in 0 ..< max(h div 4, 1):
+      for bx in 0 ..< max(w div 4, 1):
+        let (a0, a1) = (u16(at), u16(at + 2))
+        let bits = u16(at + 4) or u16(at + 6) shl 16
+        let (p0, p1) = (rgb565(a0), rgb565(a1))
+        var pal: array[4, array[4, int]]
+        pal[0] = p0
+        pal[1] = p1
+        for i in 0 .. 2:
+          if a0 > a1:
+            pal[2][i] = (2 * p0[i] + p1[i]) div 3
+            pal[3][i] = (p0[i] + 2 * p1[i]) div 3
+          else:
+            pal[2][i] = (p0[i] + p1[i]) div 2
+        pal[2][3] = 255
+        pal[3][3] = if a0 > a1: 255 else: 0
+        for j in 0 .. 15:
+          let (x, y) = (bx * 4 + j mod 4, by * 4 + j div 4)
+          if x < w and y < h:
+            let c = pal[bits shr (2 * j) and 3]
+            for i in 0 .. 3: result.rgba[(y * w + x) * 4 + i] = uint8(c[i])
+        at += 8
+
 proc safeName*(file: string): string =
   ## A file's name as an instance name: letters, digits and _, upper case.
   for ch in file.splitFile.name:

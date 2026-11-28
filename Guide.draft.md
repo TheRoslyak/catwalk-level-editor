@@ -22,11 +22,13 @@ changed later in View > Settings > General.
 
 ## Window
 
-- **Toolbar:** tools, duplicate and flips, UV lock, local axes, snap and grid. On the right are
+- **Toolbar:** tools, duplicate and flips, UV lock, local axes, snap, multisurface snapping and grid. On the right are
   the spawn point, the start point (beginning or a save point), **Build** and **Play**.
 - **Tool options strip:** settings for the current tool (with no tool: the shape new
-  brushes get, and Move objects by). **Overlays** is on its right: the grid's color, opacity and
-  thickness, and entity directions.
+  brushes get, and Move objects by). Cylinders take TrenchBroom's options: axis, sides,
+  circle shape, hollow walls, and Triangle fan (ends made of triangles around the middle).
+  Group joins a shape's brushes; Apply rebuilds the selection.
+  **Overlays** is on its right: the grid's color, opacity and thickness, and entity directions.
 - **Map views:** 1–4 panes (View menu), in the **Viewport** panel with the tool
   options strip. The 2D views share zoom and pan.
 - **View header:** each view has buttons for Realtime preview (right-click it to choose
@@ -38,7 +40,12 @@ changed later in View > Settings > General.
   Notes in the 3D view; right-click it to choose which and how close to the camera Notes
   start to show; hidden faces can't be clicked). View
   options also has **Entity directions**: arrows for the way characters, flags, turrets,
-  particles and lights face.
+  particles and lights face. A 3D view's camera button on the right (**Take Photo**) saves
+  that view as the game draws it (no grid, selection, gizmos or editor-only faces) as the
+  project's `preview.png`; Build puts it next to the level (level.ini `preview=`), and
+  Arklite shows it as the map's picture on the Join page, fitted into 200×75. Right-click
+  it to untick **konoko_generic**: the photo then leaves out characters of that class (the
+  button gets a dashed outline while it does; the views still show them).
 - **Panels:** Viewport, Properties, Map, Files, Classes, Entity Browser, Texture Browser,
   Texture Collections, Sound Browser, Console, Issues and Scripts. Drag a panel's tab onto
   another panel's tabs (or its middle) to tab it there, or onto a side of a panel or of the
@@ -80,7 +87,7 @@ header that names it:
   copies and size, and Ungroup. A strip above Properties shows which group the selection
   is in.
 - **Face** (faces or pieces): the UV view, texture shift, scale and rotation, Face and
-  World align, flips and 90° turns, script id, shade, tint and surface flags.
+  World align, flips and 90° turns, script id, shade, tint, unlit, emissive and surface flags.
 
 #### UV view
 
@@ -167,7 +174,8 @@ action values.
 With a Particle object selected, the panel at the 3D view's bottom right plays it from
 the start (even one that waits for a script, with or without Realtime preview), stops its
 emission, and loops it. With Realtime preview's particles on, the views show each class
-edit as you make it.
+edit as you make it, and particles that a trigger volume's Entry or Inside script starts
+(such as level 19's snow) run as if the player had walked in.
 
 ### Entity Browser
 
@@ -222,10 +230,15 @@ needed.
 
 Red border: current texture, yellow: used in the level. Click one to apply it to the
 selected faces; right-click it to select the faces or pieces that use it, or copy its
-name. **Group** heads the textures by collection, **Used** keeps the ones the level
+name. **Refresh** in that menu reads the texture's picture again (the file it was imported
+from, or its collection's picture, else its TGA), and **Live editing** does so each time
+you save that file in a paint program, until you untick it or close Catwalk. For a texture
+imported before Catwalk kept its picture, it looks for the one picture named like it in the
+project folder; if there's none, or more than one, it asks you to pick it, once. **Group** heads the textures by collection, **Used** keeps the ones the level
 uses, and the alpha button keeps the see-through ones. **Import** adds your own pictures
 (PNG, JPG, BMP, GIF, QOI, PPM, TGA, DDS, TIFF) as `CW_<NAME>` textures: each side becomes
 a power of 2, at most 1024 (Arklite lifts the game's 256×256 limit; alpha is kept).
+Every import's file dialog opens in the folder that import last took its files from.
 
 **Texture Collections** sets what the browser lists, as in TrenchBroom. Add moves a
 collection from Available to Enabled (double-click does too) and Up / Down set its
@@ -482,6 +495,13 @@ so a tinted wall stays lit and shadowed like before, only in its color. Bakes do
 it, and it also colors the face's light animations and unlit corners, in the views and in
 the game.
 
+A face's **Unlit** (0–1) works like a corner's Unlit factor for the whole face, and adds to
+its corners' own (0.5 and 0.5 make 0.75). **Emissive** makes the face give light: Bake
+light puts a light just in front of each of its corners (behind too when Two-sided), of
+its **Emissive color** shared out among them and reaching **Emissive radius** from each,
+with shadows. It lights everything around the face but not the face itself, so give a
+glowing panel some Unlit too.
+
 Corners are all Oni lights, so a big face can't show a pool of light in its middle. Cut it
 where the light needs more corners (Ctrl+Shift+drag, see Controls).
 
@@ -549,11 +569,11 @@ no tool active:
 | Double-click | Everything in that layer (Ctrl: add) |
 | Shift+click, Ctrl+Shift+click | Select a face, add/remove a face |
 | Shift+double-click, Shift+Alt+double-click | All faces of a piece, connected coplanar faces (Shift+Alt with one face selected: see below) |
-| Alt+click, Alt+drag, Alt+double-click | With one face selected: copy its texture, flags, tint and alignment to the clicked face, to every face the mouse passes over while the button is held, or to the whole piece (Alt+Ctrl: texture only; Alt+Shift: the alignment wraps around corners) |
+| Alt+click, Alt+drag, Alt+double-click | With one face selected: copy its texture, flags, tint and alignment to the clicked face, to every face the mouse passes over while the button is held, or to the whole piece (Alt+Ctrl: texture only; Alt+Shift: the alignment wraps around corners, and a drag turns it along curved strips) |
 | Drag the selection | Move (Alt: vertically in 3D, Shift: lock to one axis, Ctrl: duplicate first) |
 | Ctrl+drag | Paint select (Ctrl+Shift, with no face selected: faces) |
 | Shift+drag with faces selected | Paint more faces into the selection |
-| Ctrl+Shift+drag with faces selected | Cut them in two with a line parallel to the edge nearest the mouse, through every selected face the line crosses; dragged out past the edge instead, it adds a new face on the same plane, its texture running on, and so does every other selected face's open edge at the same distance. The piece stops being a brush: its faces stay separate, but CSG and removing corners no longer work on it |
+| Ctrl+Shift+drag with faces selected | Cut them in two with a line parallel to the edge nearest the mouse, through every selected face the line crosses; dragged out past the edge instead, it adds a new face on the same plane, its texture running on, and so does every other selected face's open edge at the same distance. The piece stops being a brush: its faces stay separate, but CSG and removing corners no longer work on it. With Multisurface snapping on (toolbar, Edit menu), the line snaps to another selected face's parallel edge when it comes within 10 pixels of it, shown in cyan |
 | Drag with nothing selected | Draw a brush in the chosen shape. 2D: its depth comes from the last selection. 3D: on the surface under the mouse, one grid step high; Alt changes the height, Shift makes it square, Shift+Alt a cube. |
 | Shift+drag a selected brush's face | Extrude it, along with the other selected brushes' faces on the same plane (Ctrl: split off a new brush, Alt: move the face, Ctrl+Alt: stamp a new brush) |
 | Drag a volume's face handle | Resize a sound or trigger volume (a trigger volume turns with its object) |
@@ -572,6 +592,7 @@ Tools (press the key again or Esc to leave; Shift+Esc always leaves):
 | B | Brush tool: click faces to place points, double-click a face for its corners, drag for a rectangle, Shift+drag to stretch the shape; Enter builds the brush |
 | V, E, F | Vertex, edge, face tools: click/drag handles (Ctrl toggles), drag empty space to lasso, arrows move them, Delete removes corners. Brushes stay convex. |
 | C | Clip: click or drag points (2D anywhere, 3D on faces), drag them to adjust, double-click a face to clip along it; Enter applies, Ctrl+Enter switches the side kept, Delete removes the last point. With faces selected it cuts those faces instead of whole pieces; parts dropped are deleted, and their pieces stop being brushes |
+| Spin extrude (toolbar, Tools menu) | Turns the selected faces (Shift+click) around an anchor into a bend made of brushes, one per segment: a rail's end face round its inner corner makes the curve to the next rail. Click or drag to place the anchor (it snaps to a corner within 12 pixels, else onto the face under the mouse or the grid), or type it; arrows nudge it. The options strip sets the world axis through it (X, Y, Z), the angle (up to 360°) and the segments (up to 64), shows why it can't be made when it can't, and draws the brushes textured until Enter or Apply makes them. A face turns the way it faces. Each segment's sides look like the face beside the edge they come from (the rail's top and sides), their texture running on around the bend; its ends look like the face. With Group on, several brushes become one group, unless the face's piece is in a group: then they join it. Esc removes the anchor, then leaves the tool |
 | R | Rotate: drag the ring(s) around the center handle, drag the center to move it, or Apply an angle |
 | T | Scale: drag the box's sides, edges or corners (Shift: proportional, Alt: from the center), or Apply a size |
 | T (furniture only) | Scale furniture: drag a gizmo handle to scale along the furniture's own axis (Shift: all three axes), or the middle square for all three (right or up grows, left or down shrinks); steps of 0.05 while snapping to the grid. Or Apply factors, or type its Scale in Properties |
@@ -584,7 +605,7 @@ Keys:
 | Ctrl+J / K / Shift+K / L | CSG merge / subtract / hollow (walls one grid step thick) / intersect |
 | Ctrl+K on any surface | Subtract also cuts what isn't a brush (the level's own walls and floors, open or concave pieces): faces lose the part inside the selected brushes and keep their texture and lighting. Faces it only touches, such as the floor it stands on, stay whole. Where a cut goes through a wall's two sides, the cut ends get faces with the brush's texture, and no face goes where one already is. The brushes stay selected; objects' faces and room links aren't cut |
 | Ctrl+J on faces of one plane | Join the touching ones into one face, as far as the shape stays convex (Oni's limit). Pieces from which a face moved stop being brushes: no CSG or corner removal on them |
-| L | Local axes: the move arrows and the 3D rotate rings follow the first selected object's own rotation (grid steps along those axes); press again for the world's. Kept between sessions |
+| L | Local axes: the move arrows and the 3D rotate rings follow the first selected object's own rotation (grid steps along those axes), and Shift+drag moves a sloped face along its normal; press again for the world's, where Shift+drag moves it along the world axis nearest its normal (a slope straight up or down). Kept between sessions |
 | Arrows, PgUp/PgDn | Move the selection one grid step (Ctrl: duplicate and move). With only faces selected, they move and rotate textures (Shift coarse, Ctrl fine). |
 | Alt+arrows, Alt+PgUp/PgDn | Yaw, roll, pitch by 90° (by the rotate tool's angle about its center while it is active) |
 | Ctrl+D, Ctrl+X/C/V, Ctrl+Alt+V, Del | Duplicate in place, cut/copy, paste under the mouse, paste at the original position, delete |

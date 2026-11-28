@@ -10,6 +10,8 @@ import crashlog, shellopen
 import particleevents, levelobjects, project, jobs, camera, render, geometry, geomops, objtemplates, appstate, viewtools,
   presets, library, thumbs, fieldchoices, fieldtypes, classes, files, soundscene, particlesim, ambients,
   modelimport, importedmodels
+import spinextrude
+from std/unicode import runeLen, runeSubStr
 
 const
   ToolbarHeight* = 38'f32
@@ -19,6 +21,7 @@ const
 proc duplicateAmbient(a: App, source: string, pick: proc(v: string) = nil)
 proc editAmbient(a: App, name: string)
 proc newAmbientSound(a: App)
+proc openAeMapImport*(a: App)
 
 # --- small widgets ------------------------------------------------------------------------
 
@@ -272,7 +275,7 @@ proc copySelection(a: App) =
 
 proc pasteFaceProps(a: App) =
   ## Ctrl+Shift+V: the copied face's texture, mapping (shift, scale,
-  ## rotation), flags, script id and tint onto the selected faces. Shade stays:
+  ## rotation), flags, script id, tint, unlit and emissive onto the selected faces. Shade stays:
   ## it is each face's own baked light.
   let faces = a.selectedFaceSet
   if not a.hasFaceClip or a.geo == nil or faces.len == 0: return
@@ -283,6 +286,7 @@ proc pasteFaceProps(a: App) =
     a.geo.faces[fi].flags = t.flags
     a.geo.faces[fi].scriptId = t.scriptId
     a.geo.faces[fi].untint = t.untint
+    a.geo.faces[fi].light = t.light
     let d = a.density(t.texture)
     var cur = a.geo.texFrame(fi, d)
     if not cur.ok:
@@ -575,12 +579,12 @@ proc importMenuItems(a: App, hasProj: bool): seq[MenuItem] =
   ## File > Import: recordings from sound files, a new ambient sound from
   ## scratch, and models as furniture.
   @[item("Sounds...", "", hasProj and not a.busy and a.dialog == nil, action = proc() =
-      a.dialog = startDialog(dkOpenFiles, "sounds", "Import sounds", getHomeDir(),
+      a.dialog = startDialog(dkOpenFiles, "sounds", "Import sounds", a.cfg.importDir("sounds"),
                              @SoundFormats, "Sounds")),
     item("New ambient sound...", "", hasProj and not a.busy, action = proc() = a.newAmbientSound()),
     item("Models as furniture...", "", hasProj and a.geo != nil and not a.busy and a.dialog == nil, action = proc() =
       a.dialog = startDialog(dkOpenFiles, "models", "Import models as furniture",
-                             (if a.modelImportDir.len > 0: a.modelImportDir else: getHomeDir()),
+                             a.cfg.importDir("models"),
                              @ModelFormats, "Models (OBJ, glTF, Collada)"))]
 
 proc ambientMenuItems(a: App, hasProj: bool): seq[MenuItem] =
@@ -604,6 +608,7 @@ proc menus*(a: App): seq[(string, seq[MenuItem])] =
     item("Open project...", "Ctrl+O", not a.busy, action = proc() =
       a.dialog = startDialog(dkOpenDir, "project", "Open Catwalk project", a.cfg.projectsDir, @[])),
     subMenu("Open Recent", a.recentItems()),
+    item("Import map from AE...", "", not a.busy, action = proc() = a.openAeMapImport()),
     item("Close project", "Ctrl+W", hasProj and not a.busy, action = proc() =
       a.whenSaved(proc() =
         a.closeProject())),
@@ -662,7 +667,8 @@ proc menus*(a: App): seq[(string, seq[MenuItem])] =
     item("Reset texture alignment", "Shift+R", a.selFaces.len > 0 or a.selPieces.len > 0,
          action = proc() = a.resetTextures()),
     item("UV lock", "U", true, a.uvLock, action = proc() = a.toggleUvLock()),
-    item("Local gizmo axes", "L", true, a.gizmoLocal, action = proc() = a.toggleGizmoLocal())])
+    item("Local gizmo axes", "L", true, a.gizmoLocal, action = proc() = a.toggleGizmoLocal()),
+    item("Multisurface snapping", "", true, a.multiSnap, action = proc() = a.toggleMultiSnap())])
   result.add ("Selection", @[
     item("Select all", "Ctrl+A", hasProj, action = proc() = a.selectAll()),
     item("Select none", "Ctrl+Shift+A", hasSel, action = proc() = a.clearSelection()),
@@ -682,6 +688,7 @@ proc menus*(a: App): seq[(string, seq[MenuItem])] =
     item("Face tool", "F", geo, a.tool == toolFace, action = proc() = a.setTool(toolFace)),
     sep(),
     item("Clip tool", "C", geo, a.tool == toolClip, action = proc() = a.setTool(toolClip)),
+    item("Spin extrude", "", geo, a.tool == toolSpin, action = proc() = a.setTool(toolSpin)),
     item("Rotate tool", "R", true, a.tool == toolRotate, action = proc() = a.setTool(toolRotate)),
     item("Scale tool", "T", true, a.tool == toolScale, action = proc() = a.setTool(toolScale))])
   proc gridSize(i: int): MenuItem =
@@ -825,6 +832,11 @@ proc gizmosTree(a: App): MenuNode =
   result.sep()
   result.item("Enable all", enabled = a.gizmoHidden.len > 0, action = proc() = a.gizmoHidden.clear())
 
+proc photoTree(a: App): MenuNode =
+  ## Right click on a 3D view's Take Photo button: what the photo leaves out.
+  result = newMenuRoot()
+  result.check("konoko_generic", checked = not a.photoNoKonoko, action = proc() = a.togglePhotoKonoko())
+
 proc editorOnlyTree(a: App): MenuNode =
   ## Right click on a view's Editor-only button: which of its things show.
   result = newMenuRoot()
@@ -915,6 +927,8 @@ proc dockTree(a: App, leaf: DockNode): MenuNode =
     if k != pkViewport: panelItem(add, k)
 
 proc soundTree(a: App, value: string, group: SoundGroup): MenuNode
+proc refreshTexture*(a: App, name: string): bool
+proc toggleLiveTexture*(a: App, name: string)
 
 proc contextTree(a: App): MenuNode =
   ## Right click in a view (TrenchBroom's map view menu, for Oni's objects).
@@ -926,6 +940,7 @@ proc contextTree(a: App): MenuNode =
   if c.realtime: return a.realtimeTree()
   if c.gizmos: return a.gizmosTree()
   if c.editorOnly: return a.editorOnlyTree()
+  if c.photo: return a.photoTree()
   if c.classAdd.len > 0: return a.classAddTree(c.classAdd)
   if c.classParentsOf.len > 0: return a.classParentsTree(c.classParentsOf)
   if c.importedModel.len > 0:
@@ -947,6 +962,11 @@ proc contextTree(a: App): MenuNode =
     let (tex, ok) = (c.texture, a.geometryEditable)
     result.item("Select faces", enabled = ok, action = proc() = a.selectFacesWithTexture(tex))
     result.item("Select pieces", enabled = ok, action = proc() = a.selectPiecesWithTexture(tex))
+    result.sep()
+    # The file it's made from: an import's or collection's picture, else its TGA.
+    result.check("Live editing", checked = tex in a.liveTextures,
+                 action = proc() = a.toggleLiveTexture(tex))
+    result.item("Refresh", action = proc() = discard a.refreshTexture(tex))
     result.sep()
     result.item("Copy name", action = proc() =
       setClipboardString(tex)
@@ -1280,7 +1300,7 @@ proc importSoundInto(a: App, o: LevelObject, pick: proc(v: string)) =
     for c in app.classes.values:
       if c == o: alive = true
     if alive: pick(v)
-  a.dialog = startDialog(dkOpenFiles, "fieldsound", "Import sound", getHomeDir(), @SoundFormats, "Sounds")
+  a.dialog = startDialog(dkOpenFiles, "fieldsound", "Import sound", a.cfg.importDir("sounds"), @SoundFormats, "Sounds")
 
 proc importSky*(a: App, dir: string) =
   ## A folder of faces: its popup asks which picture goes where.
@@ -1508,6 +1528,7 @@ proc drawToolbar*(a: App) =
       (toolEdge, "edge", "Edge tool (E)", true),
       (toolFace, "face", "Face tool (F)", true),
       (toolClip, "scissors", "Clip tool (C)", true),
+      (toolSpin, "spinextrude", "Spin extrude: turn the selected faces around an anchor, in segments", true),
       (toolRotate, "rotate", "Rotate tool (R)", false),
       (toolScale, "scale", "Scale tool (T)", false)]:
     if btn("tb." & $t, icon, tip, (not needsGeo) or geo, a.tool == t): a.setTool(t)
@@ -1522,9 +1543,13 @@ proc drawToolbar*(a: App) =
   if btn("tb.uvlock", "uvlock", "UV lock (U): textures move with geometry", true, a.uvLock):
     a.toggleUvLock()
   if btn("tb.localaxes", "localaxes", "Local axes (L): the move arrows and rotate rings follow " &
-         "the selected object's own rotation; off, they stay on the world's", true, a.gizmoLocal):
+         "the selected object's own rotation and Shift+drag moves a face along its normal; off, both " &
+         "stay on the world's axes", true, a.gizmoLocal):
     a.toggleGizmoLocal()
   if btn("tb.snap", "magnet", "Snap to grid (Alt+0)", true, a.snap): a.snap = not a.snap
+  if btn("tb.multisnap", "multisnap", "Multisurface snapping: with several faces selected, a " &
+         "Ctrl+Shift+drag cut snaps to their parallel edges", true, a.multiSnap):
+    a.toggleMultiSnap()
   x += 6
   var gridItems: seq[string]
   for g in GridSizes: gridItems.add &"Grid {g:g}"
@@ -1775,14 +1800,108 @@ proc drawToolOptions*(a: App, r: Rect) =
     let pick = a.dropdown("opt.shape", rect(x, y, 110, 24), $a.shape, names)
     if pick >= 0: a.shape = ShapeKind(pick)
     x += 118
-    if a.shape in {shCylinder, shCone}:
+    proc toggle(id, icon, tip: string, on: bool, size = 20): bool =
+      ## A toolbar-style toggle button (TrenchBroom's bitmap toggle buttons).
+      let r = rect(x, y, 26, 24)
+      if on: ui.rect(r, colAccentDim)
+      result = ui.iconButton(id, r, icon & $size, tip, true, on, clickFocus = false)
+      x += 28
+    if toggle("opt.shapegroup", "group",
+              "Group the created brushes if the shape consists of more than one brush", a.shapeGroup):
+      a.toggleShapeGroup()
+    x += 4
+    proc inertField(r: Rect, s: string) =
+      ## A field that takes nothing (Qt's disabled spin box).
+      ui.rect(r, colBackground)
+      ui.border(r, colBorder)
+      ui.textIn(s, rect(r.x + 6, r.y, r.w - 12, r.h), colTextDisabled)
+    case a.shape
+    of shCylinder:
+      # TrenchBroom's DrawShapeToolCylinderShapeExtensionPage.
+      gap()
+      label "Axis"
+      let axr = rect(x, y, 56, 24)
+      let ax = a.dropdown("opt.shapeaxis", axr, ["X", "Y", "Z"][a.shapeAxis], @["X", "Y", "Z"])
+      if ax >= 0: a.shapeAxis = ax
+      ui.tip(axr, "The axis the cylinder runs along (Y is up)")
+      x += 64
       label "Sides"
-      discard ui.numberField("opt.sides", rect(x, y, 100, 24), a.shapeSides, 1, 3, 64)
+      if a.shapeCircle == cmScalable:
+        var counts: seq[string]
+        for n in ScalableSides: counts.add $n
+        let p = a.dropdown("opt.precision", rect(x, y, 64, 24), counts[a.shapePrecision], counts)
+        if p >= 0: a.shapePrecision = p
+        x += 72
+      else:
+        discard ui.numberField("opt.sides", rect(x, y, 72, 24), a.shapeSides, 1, 3, 96)
+        x += 80
+      for m in CircleMode:
+        let icon = case m
+                   of cmEdgeAligned: "circleedge"
+                   of cmVertexAligned: "circlevertex"
+                   of cmScalable: "circlescalable"
+        # 24 pixels, as TrenchBroom's: at 20 the octagons look round.
+        if toggle("opt.circle." & $m.ord, icon, $m, a.shapeCircle == m, 24):
+          let c = a.shapeCircleOf.convertCircle(m)
+          a.shapeCircle = c.mode
+          a.shapeSides = c.sides.float
+          a.shapePrecision = c.precision
+      gap()
+      discard ui.checkbox("opt.hollow", vec2(x, y + 1), "Hollow", a.shapeHollow)
+      x += 32 + ui.textSize("Hollow").x
+      label "Thickness"
+      if a.shapeHollow:
+        discard ui.numberField("opt.thickness", rect(x, y, 72, 24), a.shapeThickness, 1, 0.125, 128,
+                               decimals = -1)
+      else:
+        inertField(rect(x, y, 72, 24), fmtNumber(a.shapeThickness, -1))
+      x += 80
+      # Not TrenchBroom's: each end as a triangle fan (Blender's cap fill).
+      # Hollow cylinders have no round ends to fill, so it waits greyed out.
+      gap()
+      const FanLabel = "Triangle fan"
+      let fanR = rect(x, y, 24 + ui.textSize(FanLabel).x, 24)
+      if a.shapeHollow:
+        let box = rect(x, y + 4, 16, 16)
+        ui.rect(box, colPanelRaised)
+        ui.border(box, colBorder)
+        if a.shapeFan: ui.icon("check16", box.xy + box.wh / 2, colTextDisabled)
+        ui.textIn(FanLabel, rect(x + 24, y + 1, fanR.w, 22), colTextDisabled)
+        ui.tip(fanR, "Triangle fan: for solid cylinders (Hollow is on)")
+      else:
+        discard ui.checkbox("opt.fan", vec2(x, y + 1), FanLabel, a.shapeFan)
+        ui.tip(fanR, "Each end made of triangles around its middle, one per side, " &
+                     "instead of one face")
+      x += fanR.w + 8
+    of shCone:
+      label "Sides"
+      discard ui.numberField("opt.sides", rect(x, y, 100, 24), a.shapeSides, 1, 3, 96)
       x += 108
-    elif a.shape == shStairs:
+    of shStairs:
       label "Steps"
       discard ui.numberField("opt.steps", rect(x, y, 100, 24), a.shapeSteps, 1, 1, 64)
       x += 108
+      label "Climb"
+      let clr = rect(x, y, 116, 24)
+      let cl = a.dropdown("opt.climb", clr, ClimbNames[a.shapeClimb], @ClimbNames)
+      if cl >= 0: a.shapeClimb = cl
+      ui.tip(clr, "Which way the steps go up. Longer side: along the box's longer side, " &
+                  "toward where the drag went")
+      x += 124
+    of shCuboid: discard
+    if a.shape != shCuboid:
+      # TrenchBroom's addApplyButton: enabled while something is selected.
+      gap()
+      if a.canApplyShape:
+        let tipR = rect(x, y, ui.textSize("Apply").x + 24, 24)
+        if button("opt.shapeapply", "Apply"): a.applyShapeParameters()
+        ui.tip(tipR, &"Replace the selection with a {($a.shape).toLowerAscii} filling its bounds")
+      else:
+        let w = ui.textSize("Apply").x + 24
+        ui.rect(rect(x, y, w, 24), colPanelRaised)
+        ui.border(rect(x, y, w, 24), colBorder)
+        ui.textIn("Apply", rect(x, y, w, 24), colTextDisabled, h = CenterAlign)
+        x += w + 6
     gap()
     label "Move objects by"
     let ev = ui.textField("opt.moveby", rect(x, y, 140, 24), a.moveBy, "x y z")
@@ -1805,6 +1924,63 @@ proc drawToolOptions*(a: App, r: Rect) =
       x += ui.textSize(s).x + 34
     if button("opt.clipapply", "Apply (Enter)"): a.applyClip()
     if button("opt.clipreset", "Reset"): a.resetClip()
+  of toolSpin:
+    # Enter in these fields only commits them, not Apply too.
+    if ui.focusId in ["opt.spinanchor", "opt.spinangle#field", "opt.spinsegments#field"] and
+       (ui.window.buttonPressed[KeyEnter] or ui.window.buttonPressed[NumpadEnter]):
+      ui.navTaken.incl {KeyEnter, NumpadEnter}
+    label "Anchor"
+    if ui.focusId != "opt.spinanchor":
+      a.spinAnchorText = if a.spinAnchorSet: fmtVec(a.spinAnchor) else: ""
+    let ev = ui.textField("opt.spinanchor", rect(x, y, 140, 24), a.spinAnchorText, "click a corner")
+    if eeCommitted in ev:
+      let (ok, c) = parseVec(a.spinAnchorText)
+      if ok: a.setSpinAnchor(c)
+    x += 148
+    label "Axis"
+    let axr = rect(x, y, 56, 24)
+    let ax = a.dropdown("opt.spinaxis", axr, ["X", "Y", "Z"][a.spinAxis], @["X", "Y", "Z"])
+    if ax >= 0: a.spinAxis = ax
+    ui.tip(axr, "The world axis through the anchor the faces turn around (Y is up)")
+    x += 64
+    label "Angle"
+    discard ui.numberField("opt.spinangle", rect(x, y, 72, 24), a.spinAngle, 15, 1, MaxSpinAngle,
+                           decimals = -1)
+    x += 80
+    label "Segments"
+    discard ui.numberField("opt.spinsegments", rect(x, y, 64, 24), a.spinSegments, 1, 1,
+                           MaxSpinSegments.float)
+    x += 72
+    block:
+      let r = rect(x, y, 26, 24)
+      if a.shapeGroup: ui.rect(r, colAccentDim)
+      if ui.iconButton("opt.spingroup", r, "group20", "Group the created brushes if there are several " &
+                       "(when the faces' pieces aren't in a group already)", true, a.shapeGroup,
+                       clickFocus = false):
+        a.toggleShapeGroup()
+      x += 32
+    gap()
+    proc fitLabel(s: string) =
+      ## What's left of the strip, cut short with "…" and whole in a tip.
+      let room = r.x + r.w - 140 - LayoutButtonsW - x - 8
+      if room < 40: return
+      var t = s
+      if ui.textSize(t, FontSmall).x > room:
+        ui.tip(rect(x, y, room, 24), s)
+        while t.runeLen > 1 and ui.textSize(t & "…", FontSmall).x > room: t = t.runeSubStr(0, t.runeLen - 1)
+        t &= "…"
+      label t
+    let (pv, err) = a.spinPreview
+    if pv != nil:
+      if button("opt.spinapply", "Apply (Enter)"): a.applySpin()
+      fitLabel &"{pv.pieces.len} brush(es). Shift+click faces; click or drag the anchor (corners snap), arrows nudge it."
+    else:
+      let w = ui.textSize("Apply (Enter)").x + 24
+      ui.rect(rect(x, y, w, 24), colPanelRaised)
+      ui.border(rect(x, y, w, 24), colBorder)
+      ui.textIn("Apply (Enter)", rect(x, y, w, 24), colTextDisabled, h = CenterAlign)
+      x += w + 6
+      if err.len > 0: fitLabel err
   of toolRotate:
     label "Center"
     if ui.focusId != "opt.rotcenter": a.rotCenterText = fmtVec(a.rotCenter)
@@ -2115,6 +2291,9 @@ proc updateParticles*(a: App) =
       a.particleSim.setEditedClasses(edited)
       a.particleRestart = true
   a.particleSim.loop = a.particleLoop
+  # What the trigger volumes start runs, as if the player had walked in (sync
+  # starts an object over when this changes).
+  a.particleScriptTags = if live: a.trgvStartedTags else: initHashSet[string]()
   var sources = a.particleSources
   if not live: sources.keepItIf(it.id in a.particlePlaying)
   if a.particleRestart:
@@ -2326,7 +2505,7 @@ proc fogRows(a: App, x: float32, y: var float32, w: float32) =
     a.propNote("Oni's default: nothing in the level's scripts sets the fog.", x, y, w)
 
 proc lightingRows(a: App, x: float32, y: var float32, w: float32) =
-  ## Baked lighting: ambient color, automatic or manual baking, Bake light.
+  ## Baked lighting: ambient color, soft shadows, light bounces, automatic or manual baking, Bake light.
   let ui = a.ui
   var n, on = 0
   for o in a.objects:
@@ -2370,6 +2549,31 @@ proc lightingRows(a: App, x: float32, y: var float32, w: float32) =
     a.proj.softShadows = soft
     a.editProject("Change Soft Shadows", before)
   y += 30
+  var bounces = a.proj.bounces.float
+  let nr = a.propName("Light bounces", x, y, w, "Indirect light: how many times the lights' light bounces " &
+    "off the faces to light what's around them (a lit floor lights the walls and ceiling over it). " &
+    "0 = none. The ambient color doesn't bounce. Each bounce adds less light than the one before.")
+  if ui.numberField("map.bounces", nr, bounces, 1, 0, MaxBounces.float):
+    let before = a.proj.projSettings
+    a.proj.bounces = clamp(int(round(bounces)), 0, MaxBounces)
+    a.editProject("Change Light Bounces", before, "map.bounces")
+  y += 30
+  var strength = a.proj.bounceStrength
+  let gr = a.propName("Bounce strength", x, y, w, "Times the bounced light. 1 = what the faces give back: " &
+    "their textures' average color times their tint. Above 1 brightens it, 0 turns it off.")
+  if ui.numberField("map.bouncestrength", gr, strength, 0.05, 0, MaxBounceStrength, 2):
+    let before = a.proj.projSettings
+    a.proj.bounceStrength = strength
+    a.editProject("Change Bounce Strength", before, "map.bouncestrength")
+  y += 30
+  var tinted = a.proj.bounceTint
+  let cr = a.propName("Colored bounces", x, y, w, "On: bounced light takes the color of the faces it bounces " &
+    "off (a red wall casts red light). Off: only their brightness, so it keeps the lights' colors.")
+  if ui.checkbox("map.bouncetint", vec2(cr.x, y + 2), "", tinted):
+    let before = a.proj.projSettings
+    a.proj.bounceTint = tinted
+    a.editProject(if tinted: "Turn On Colored Bounces" else: "Turn Off Colored Bounces", before)
+  y += 30
   var auto = a.proj.autoBake
   let br = a.propName("Bake automatically", x, y, w, "On: every change to a light, the ambient color " &
     "or the geometry rebakes the vertex lighting right away. Off: it changes only when you press Bake " &
@@ -2378,11 +2582,30 @@ proc lightingRows(a: App, x: float32, y: var float32, w: float32) =
     let before = a.proj.projSettings
     a.proj.autoBake = auto
     a.editProject(if auto: "Turn On Automatic Baking" else: "Turn Off Automatic Baking", before)
-    if auto and a.bakeKey != a.lightingKey: a.bakeLights()   # one undo step to get back to
+    if auto and (a.bakeKey != a.lightingKey or (a.proj.autoBounce and a.indirectStale)):
+      a.bakeLights()   # one undo step to get back to
   y += 30
-  let stale = a.geo != nil and a.bakeKey != a.lightingKey
+  var autoBounce = a.proj.autoBounce
+  let ir = a.propName("Indirect light", x, y, w, "With Bake automatically on: on, every " &
+    "automatic bake works out the bounced light too; off, automatic bakes give the lights' direct light " &
+    "only (fast on big levels) and the bounced light comes with Bake light.")
+  if ui.checkbox("map.autobounce", vec2(ir.x, y + 2), "Calculate automatically", autoBounce):
+    let before = a.proj.projSettings
+    a.proj.autoBounce = autoBounce
+    a.editProject(if autoBounce: "Turn On Automatic Indirect Light" else: "Turn Off Automatic Indirect Light",
+                  before)
+    if autoBounce and a.proj.autoBake and a.indirectStale: a.bakeLights()   # one undo step to get back to
+  y += 30
+  let stale = a.geo != nil and (a.bakeKey != a.lightingKey or a.indirectStale)
   let lr = a.propName("Lighting", x, y, w)
-  if not a.proj.autoBake:
+  if a.proj.autoBake and a.indirectStale and not a.proj.autoBounce:
+    if ui.textButton("map.bake", rect(lr.x, y, 96, 26), "Bake light", primary = true):
+      a.bakeLights()
+    let st = count & " · indirect light not baked since the last change"
+    let tr = rect(lr.x + 102, y, lr.w - 102, 26)
+    ui.textIn(ui.ellipsize(st, tr.w, FontSmall), tr, colTextDim, FontSmall)
+    ui.tip(tr, st)
+  elif not a.proj.autoBake:
     if ui.textButton("map.bake", rect(lr.x, y, 96, 26), "Bake light", primary = stale):
       a.bakeLights()
     let st = if a.geo == nil: "No editable geometry"
@@ -2993,6 +3216,7 @@ proc drawLevelInfo(a: App, r: Rect) =
     y += 30
     var skyItems = @["None"]
     for s in Skies: skyItems.add s
+    for s in a.proj.levelSkies: skyItems.add s   # the level's own (an AE map's)
     for s in a.proj.customSkies: skyItems.add s
     skyItems.add "Import custom sky..."
     let sr = a.propName("Sky", x, y, w, "The skybox. A custom one comes from a folder with its six pictures (the bottom " &
@@ -3000,7 +3224,7 @@ proc drawLevelInfo(a: App, r: Rect) =
     let si = a.dropdown("map.sky", sr, if a.proj.sky.len > 0: a.proj.sky else: "None", skyItems)
     if si == skyItems.high:
       if a.dialog == nil:
-        a.dialog = startDialog(dkOpenDir, "sky", "Folder with the sky's pictures", getHomeDir())
+        a.dialog = startDialog(dkOpenDir, "sky", "Folder with the sky's pictures", a.cfg.importDir("sky"))
     elif si >= 0:
       let before = a.proj.projSettings
       a.proj.sky = if si == 0: "" else: skyItems[si]
@@ -3849,7 +4073,6 @@ proc importModels*(a: App, files: seq[string], at = vec3(0, 0, 0), atGiven = fal
     a.say("Not models Catwalk reads (" & ModelFormats.join(", ") & "): " &
           files.filterIt(not it.isModelFile).mapIt(it.extractFilename).join(", "), true)
   if models.len == 0: return
-  a.modelImportDir = models[0].parentDir
   let start = if atGiven: at else: a.placeAtView
   let app = a
   a.startJob(importModelsJob(a.cfg, a.proj, models, proc(rs: seq[ImportedModel]) =
@@ -5591,6 +5814,9 @@ proc faceEdit(a: App, label: string, fn: proc(fi: int)) =
 
 include uvedit
 
+var planeFaces: seq[int]
+var planeFacesFor: tuple[geo: Geometry, version: int, first: int, faces: seq[int]]
+
 proc drawFaceProps(a: App, x, y0, w: float32): float32 =
   ## Properties for selected faces (or pieces): texture mapping, flags, script
   ## id, shade and tint. Returns where the rows end.
@@ -5607,11 +5833,68 @@ proc drawFaceProps(a: App, x, y0, w: float32): float32 =
   a.loadThumbnails()
   let size = a.texSizeText(f0.texture)
   a.propText("Selected", &"{faces.len} face(s)", x, y, w)
-  a.propText("Texture", f0.texture & (if size.len > 0: " · " & size else: ""), x, y, w)
+  # The texture's name is a link: the Texture Browser scrolls to it.
+  block:
+    let vr = a.propName("Texture", x, y, w)
+    let name = ui.ellipsize(f0.texture, vr.w - 4, FontSmall)
+    let nw = ui.textSize(name, FontSmall).x
+    let lr = rect(vr.x, vr.y, min(nw + 2, vr.w), vr.h)
+    let hov = ui.hover(lr)
+    ui.textIn(name, vr, (if hov: colText else: colAccent), FontSmall)
+    if hov: ui.rect(rect(vr.x, vr.y + vr.h / 2 + 7, nw, 1), colText)
+    if size.len > 0 and nw + 8 < vr.w:
+      ui.textIn(ui.ellipsize("· " & size, vr.w - nw - 8, FontSmall),
+                rect(vr.x + nw + 6, vr.y, vr.w - nw - 6, vr.h), colTextDim, FontSmall)
+    ui.tip(lr, f0.texture & ": click to show it in the Texture Browser")
+    if hov and ui.pressed():
+      ui.consumeClick()
+      a.texReveal = f0.texture
+      a.showPanel(pkTextureBrowser)
+    y += 30
+  let key = a.faceKey(faces)
+  # The texture pixels the face covers with its mapping (the size a custom
+  # texture needs to fit it 1:1), and with several faces selected the same
+  # over those on its plane that touch it, in its mapping.
+  block:
+    proc px(v: float): string =
+      if abs(v - round(v)) < 0.05: $int(round(v)) else: &"{v:.1f}"
+    proc aspect(pw, ph: float): string =
+      ## Width to height: whole terms (3:1, 9:4) while they stay small, else
+      ## one side as 1 (2.34:1, 1:1.5).
+      if pw <= 0 or ph <= 0: return ""
+      let (iw, ih) = (round(pw), round(ph))
+      if abs(pw - iw) < 0.05 and abs(ph - ih) < 0.05 and iw >= 1 and ih >= 1:
+        let g = gcd(iw.int, ih.int)
+        if iw.int div g <= 16 and ih.int div g <= 16: return $(iw.int div g) & ":" & $(ih.int div g)
+      proc dec(v: float): string = (&"{v:.2f}").strip(leading = false, chars = {'0'}).strip(leading = false, chars = {'.'})
+      if pw >= ph: dec(pw / ph) & ":1" else: "1:" & dec(ph / pw)
+    proc spanText(span: array[2, float]): string =
+      if f0.texture in a.texSizes:
+        let (tw, th) = a.texSizes[f0.texture]
+        let (pw, ph) = (span[0] * tw.float, span[1] * th.float)
+        let r = aspect(pw, ph)
+        px(pw) & " × " & px(ph) & " px" & (if r.len > 0: " · " & r else: "")
+      else:
+        &"{span[0]:.3g} × {span[1]:.3g} repeats"
+    let (ok, span) = a.geo.uvSpan([first], first)
+    if ok:
+      a.propText("Pixels", spanText(span), x, y, w,
+                 "The texture pixels this face covers (width × height) and their aspect ratio, with its " &
+                 "mapping: a texture this size fits it once, at the same scale")
+    if faces.len > 1:
+      if planeFacesFor.geo != a.geo or planeFacesFor.version != a.geo.version or
+         planeFacesFor.first != first or planeFacesFor.faces != key:
+        planeFaces = a.geo.touchingOnPlane(first, key)
+        planeFacesFor = (a.geo, a.geo.version, first, key)
+      if planeFaces.len > 1:
+        let (pok, pspan) = a.geo.uvSpan(planeFaces, first)
+        if pok:
+          a.propText("Plane pixels", spanText(pspan) & &" · {planeFaces.len} faces", x, y, w,
+                     "The same pixels and aspect ratio over the selected faces on this face's plane that touch it " &
+                     &"({planeFaces.len} with it), measured with this face's mapping and texture size")
   a.drawUvEditor(x, y, w, faces, first)
   # Texture mapping, absolute and live: shown for the first face, an edit
   # sets that one value on every selected face.
-  let key = a.faceKey(faces)
   if a.texFramesFor.geo != a.geo or a.texFramesFor.version != a.geo.version or
      a.texFramesFor.faces != key:
     a.texFrames.clear()
@@ -5721,6 +6004,69 @@ proc drawFaceProps(a: App, x, y0, w: float32): float32 =
       let ch = colorComponent
       a.faceEdit("Tint " & ["red", "green", "blue"][max(0, ch)], proc(fi: int) = setTint(fi, c, ch))
   y += 30
+  # Unlit: the whole face's unlit factor, on top of its corners' own (unlitAt).
+  var unlit = f0.light.unlit.float
+  var unlitMixed = false
+  for fi in key:
+    if a.geo.faces[fi].light.unlit.float != unlit: unlitMixed = true
+  let ur = a.propName("Unlit", x, y, w, "How far the face ignores its light: 0 = lit by its corners' " &
+    "colors, 1 = at full brightness, keeping their hue (255 0 0 stays 255 0 0, gray and black go white). " &
+    "Adds to each corner's own Unlit factor (0.5 and 0.5 make 0.75). In the views and the game.")
+  if ui.numberField("face.unlit", ur, unlit, 0.05, 0, 1, decimals = 2, live = true, mixed = unlitMixed):
+    let v = unlit.float32
+    a.faceEdit("Unlit", proc(fi: int) = app.geo.faces[fi].light.unlit = v)
+  y += 30
+  # Emissive: the bake lights the face's surroundings from its corners (lighting.nim).
+  var nEmit = 0
+  for fi in key:
+    if a.geo.faces[fi].light.emissive: inc nEmit
+  var emissive = nEmit == key.len
+  let er = a.propName("Emissive", x, y, w, "On: the face gives light, like a lamp panel or a screen. " &
+    "Bake light puts a light just in front of each of its corners (behind too when Two-sided), with " &
+    "shadows, which lights everything around it but not the face itself: set Unlit to make it look bright.")
+  if ui.checkbox("face.emissive", vec2(er.x, y + 2), "", emissive, mixed = nEmit > 0 and nEmit < key.len):
+    let on = emissive
+    a.applyToFaces(if on: "Emissive on" else: "Emissive off", proc(fi: int) =
+      var l = app.geo.faces[fi].light
+      l.emissive = on
+      if on and l.emitColor == [0'u8, 0, 0]: l.emitColor = [255'u8, 255, 255]
+      if on and l.emitRadius <= 0: l.emitRadius = DefaultEmitRadius
+      app.geo.faces[fi].light = l)
+  y += 30
+  if nEmit > 0:
+    var emits: seq[string]
+    for fi in key:
+      let c = a.geo.faces[fi].light.emitColor
+      let s = fmtRgb([c[0].int, c[1].int, c[2].int])
+      if s notin emits and emits.len < 32: emits.add s
+    var emitText = if emits.len == 1: emits[0] else: ""
+    let ecR = a.propName("Emissive color", x, y, w, "The light the face gives (0–255), shared out among " &
+      "its corners: a small face lights its surroundings about as one light of this color would.")
+    proc setEmit(fi: int, c: RGB, ch: int) =
+      for k in 0 .. 2:
+        if ch < 0 or ch == k: app.geo.faces[fi].light.emitColor[k] = uint8(clamp(c[k], 0, 255))
+    let ecTarget = ColorTarget(
+      live: proc(c: RGB) = app.faceEdit("Emissive color", proc(fi: int) = setEmit(fi, c, -1)),
+      done: proc(changed: bool) = discard)
+    let eev = ui.colorField("face.emitColor", ecR, emitText, ecTarget,
+                            if emits.len > 1: emits.join(";") else: "")
+    if eeCommitted in eev:
+      let (ok, c) = parseColor(emitText)
+      if ok:
+        let ch = colorComponent
+        a.faceEdit("Emissive " & ["red", "green", "blue"][max(0, ch)], proc(fi: int) = setEmit(fi, c, ch))
+    y += 30
+    var radius = f0.light.emitRadius.float
+    var radiusMixed = false
+    for fi in key:
+      if a.geo.faces[fi].light.emitRadius.float != radius: radiusMixed = true
+    let rr = a.propName("Emissive radius", x, y, w, "How far the face's light reaches from each of its " &
+      "corners, in world units (a placed point light's default is 200). It fades smoothly to nothing there.")
+    if ui.numberField("face.emitRadius", rr, radius, 5, 0, 10000, decimals = 1, live = true,
+                      mixed = radiusMixed):
+      let v = radius.float32
+      a.faceEdit("Emissive radius", proc(fi: int) = app.geo.faces[fi].light.emitRadius = v)
+    y += 30
   # Flags.
   a.propGroup("Surface flags", x, y, w)
   let cellW = (w - 10) / 2
@@ -5933,7 +6279,7 @@ proc drawTextureBrowser(a: App, br: Rect) =
       for fc in a.geo.faces: used.incl fc.texture
     var dropped: seq[string]
     for c in a.texCollections:
-      if c.level > 0 and c.id in a.proj.textureCollections and c.ready and
+      if (c.level > 0 or c.level == UiLevel) and c.id in a.proj.textureCollections and c.ready and
          not c.textures.anyIt(it in used):
         dropped.add c.id
     var names: seq[string]
@@ -5968,13 +6314,38 @@ proc drawTextureBrowser(a: App, br: Rect) =
   if a.texGroup: ui.border(groupR, colAccent, 2)
   ui.tip(groupR, "Group textures by collection")
   if ui.textButton("tex.import", importR, "Import") and a.dialog == nil and a.proj != nil:
-    a.dialog = startDialog(dkOpenFiles, "textures", "Import textures", getHomeDir(),
+    a.dialog = startDialog(dkOpenFiles, "textures", "Import textures", a.cfg.importDir("textures"),
                            @DirectFormats & @OniSplitFormats, "Images")
   ui.tip(importR, &"Import pictures as textures: PNG, JPG, BMP, GIF, QOI, PPM, TGA, DDS or TIFF. " &
                   &"Sides become powers of 2, at most {MaxTextureSide}.")
   let list = rect(br.x, br.y + 64, br.w, br.h - 64)
   if a.proj == nil: return
   a.loadThumbnails()
+  # The Face tab's texture link: whatever hides the texture here (the search,
+  # Used, Alpha, a folded group) gives way; it's scrolled to below.
+  if a.texReveal.len > 0:
+    let t = a.texReveal
+    var ci = -1
+    for (n, c) in a.enabledTextures:
+      if n == t:
+        ci = c
+        break
+    if ci < 0:
+      var where = ""
+      for c in a.texCollections:
+        if t in c.textures:
+          where = c.name
+          break
+      a.say(if where.len > 0: &"{t} is in {where}, which isn't enabled here: turn it on in Collections"
+            else: &"{t} isn't in any texture collection", true)
+      a.texReveal = ""
+    else:
+      let q = a.texFilter.strip.toLowerAscii
+      let qs = q.replace("x", "×")
+      if q.len > 0 and q notin t.toLowerAscii and qs notin a.texSizeText(t): a.texFilter = ""
+      if a.texUsedOnly and t notin a.usedTextures: a.texUsedOnly = false
+      if a.texAlphaOnly and not a.texAlpha.getOrDefault(t): a.texAlphaOnly = false
+      a.texClosed.excl a.texCollections[ci].id
   let f = a.texFilter.strip.toLowerAscii
   let used = a.usedTextures
   # The current texture: the selected faces' (red border), else the one picked.
@@ -6045,6 +6416,12 @@ proc drawTextureBrowser(a: App, br: Rect) =
   if anchor >= 0:
     let c = cells[anchor]
     a.texScroll = c.y + anchorFrac * c.h - anchorAt
+  if a.texReveal.len > 0:
+    let i = shown.find(a.texReveal)
+    if i >= 0:
+      a.texScroll = cells[i].y + cells[i].h / 2 - list.h / 2
+      a.texCursor = i
+    a.texReveal = ""
   if ui.hover(list) and not ui.scrollConsumed: a.texScroll += ui.wheelNotches * cell
   ui.scrollArea("tex.list", list, a.texScroll)
   ui.pushClip(list)
@@ -6105,6 +6482,13 @@ proc drawTextureBrowser(a: App, br: Rect) =
       let badge = rect(r.x + r.w - 5 - ts.x - 6, r.y + r.h - 5 - ts.y - 1, ts.x + 6, ts.y + 1)
       ui.rect(badge, pm(0, 0, 0, 190))
       ui.text(size, vec2(badge.x + 3, badge.y), colText, FontSmall)
+    # Live editing: its file is watched (upper left, on the accent color).
+    let live = t in a.liveTextures
+    if live:
+      let ls = ui.textSize("Live", FontSmall)
+      let badge = rect(r.x + 5, r.y + 5, ls.x + 6, ls.y + 1)
+      ui.rect(badge, colAccent)
+      ui.text("Live", vec2(badge.x + 3, badge.y), colText, FontSmall)
     ui.text(ui.ellipsize(t, cell - 4, FontSmall), vec2(cx, cy + cell - 6), colTextDim, FontSmall)
     if ui.hover(r) and ui.pressed():
       ui.consumeClick()
@@ -6114,7 +6498,8 @@ proc drawTextureBrowser(a: App, br: Rect) =
       a.texCursor = i
       a.ctx = CtxMenu(pos: ui.mouse, view: -1, face: -1, texture: t)
       a.menuSys.openContext(ui.mouse)
-    ui.tip(r, t & (if size.len > 0: " · " & size else: "") & (if t in used: " (used)" else: ""))
+    ui.tip(r, t & (if size.len > 0: " · " & size else: "") & (if t in used: " (used)" else: "") &
+              (if live: " · live editing " & a.liveTextures[t].file else: ""))
   discard ui.listNav("tex.list", list, cells, a.texCursor)
   if listFocused and a.texCursor in 0 ..< shown.len:
     let c = cells[a.texCursor]
@@ -6122,6 +6507,125 @@ proc drawTextureBrowser(a: App, br: Rect) =
     if ui.navActivate("tex.list"): apply(shown[a.texCursor])
   ui.popClip()
   ui.scrollbar("tex.list", list, a.texScroll, contentH)
+
+proc fileStamp(path: string): (Time, int64) =
+  try: (getLastModificationTime(path), getFileSize(path))
+  except CatchableError: (Time(), -1'i64)
+
+proc texturesReloaded(a: App, names: seq[string]) =
+  ## The textures' TGAs changed on disk: their tiles and the views' copies follow.
+  for name in names:
+    try: a.reloadThumbnail(name)
+    except CatchableError: discard
+    for p in [a.texturePath(name), a.collectionCopy(name)]:
+      if p.len > 0: discard a.rend.reloadTexture(p)
+  if names.len > 0: inc a.texturesChanged   # their colors bounce
+
+proc refreshFrom(a: App, name, file: string, quiet = false): bool =
+  ## Makes the texture's TGA copies from file again and shows them. False
+  ## when it can't be read now; quiet: no message when it worked.
+  if a.proj == nil: return
+  if not fileExists(file):
+    a.say("Can't refresh " & name & ": its file " & file & " is gone", true)
+    return
+  let copies = if file == a.textureFile(name): @[] else: a.textureOrigin(name).copies
+  if copies.len > 0 and file.needsOniSplit:
+    # DDS, TIFF: OniSplit reads them, in the background.
+    let app = a
+    let work = a.proj.buildDir / "refresh" / name
+    a.startLoad("texrefresh:" & name, "Refreshing " & name, proc(): Job =
+      refreshTextureJob(app.cfg, file, copies, work, app.proj.buildDir / "textures.log"),
+      proc() =
+        app.texturesReloaded(@[name])
+        if not quiet: app.say "Refreshed " & name & " from " & file)
+    return true
+  try:
+    for c in copies: fitPicture(file, c)
+    a.texturesReloaded(@[name])
+    if not quiet: a.say "Refreshed " & name & " from " & file
+    result = true
+  except CatchableError as e:
+    a.say("Can't read " & file & " for " & name & ": " & e.msg, true)
+
+proc startLive(a: App, name, file: string) =
+  a.liveTextures[name] = LiveTexture(file: file, stamp: fileStamp(file))
+  a.say "Live editing " & name & ": watching " & file
+
+proc originOrAsk(a: App, name: string, live: bool): string =
+  ## The file a texture is made from. An imported texture whose picture
+  ## isn't known: the one picture named like it (kept in project.json), else
+  ## "" and a file dialog asks for it; once picked, texOriginPicked does the
+  ## Refresh (live false) or turns Live editing on.
+  result = a.textureOrigin(name).file
+  if result.len > 0: return
+  let guesses = a.textureOriginGuesses(name)
+  if guesses.len == 1:
+    a.setTextureOrigin(name, guesses[0])
+    a.say name & " is made from " & guesses[0] & " (found by its name)"
+    return guesses[0]
+  if a.dialog != nil:
+    a.say("Close the open file dialog, then try again: Catwalk needs to ask which picture " &
+          name & " is made from", true)
+    return
+  a.texOriginPending = (name, live)
+  a.say(if guesses.len == 0: "Which picture is " & name & " made from? Catwalk didn't keep it: pick it"
+        else: &"{guesses.len} pictures are named like {name}: pick the one it's made from")
+  a.dialog = startDialog(dkOpenFile, "texorigin", "Picture " & name & " is made from",
+                         if guesses.len > 0: guesses[0].parentDir
+                         elif "textures" in a.cfg.importDirs: a.cfg.importDir("textures")
+                         else: a.proj.dir,
+                         @DirectFormats & @OniSplitFormats, "Pictures")
+
+proc refreshTexture*(a: App, name: string): bool =
+  ## Texture Browser's Refresh: reads the texture's file again.
+  let file = a.originOrAsk(name, live = false)
+  if file.len > 0: result = a.refreshFrom(name, file)
+
+proc toggleLiveTexture*(a: App, name: string) =
+  ## Texture Browser's Live editing: on, the texture's file is watched
+  ## (pollLiveTextures) and read again each time it changes.
+  if name in a.liveTextures:
+    a.liveTextures.del name
+    a.say "Live editing off for " & name
+    return
+  let file = a.originOrAsk(name, live = true)
+  if file.len == 0: return
+  if not fileExists(file):
+    a.say("Can't live edit " & name & ": its file " & file & " isn't there", true)
+    return
+  a.startLive(name, file)
+
+proc texOriginPicked*(a: App, file: string) =
+  ## The picture asked for by originOrAsk: kept, then the Refresh or Live editing goes on.
+  let (name, live) = a.texOriginPending
+  a.texOriginPending = ("", false)
+  if name.len == 0 or a.proj == nil: return
+  a.setTextureOrigin(name, file)
+  if live:
+    if name notin a.liveTextures: a.startLive(name, file)
+    discard a.refreshFrom(name, file, quiet = true)
+  else: discard a.refreshFrom(name, file)
+
+proc pollLiveTextures*(a: App) =
+  ## Each live texture's file, looked at twice a second: a change is read
+  ## once the file has stayed the same for a moment (an editor still writing
+  ## it would give half a picture).
+  if a.liveTextures.len == 0 or a.proj == nil: return
+  let now = epochTime()
+  if now - a.liveCheck < 0.5: return
+  a.liveCheck = now
+  var due: seq[string]
+  for name, live in a.liveTextures.mpairs:
+    let st = fileStamp(live.file)
+    if st[1] < 0: continue   # Gone for now (an editor replacing it): wait.
+    if st != live.stamp:
+      live.stamp = st
+      live.changedAt = now
+    elif live.changedAt > 0 and now - live.changedAt >= 0.4:
+      live.changedAt = 0
+      due.add name
+  for name, live in a.liveTextures:
+    if name in due: discard a.refreshFrom(name, live.file, quiet = true)
 
 proc readTextureSources(a: App, sources: seq[string]) =
   ## Turns picture file and folder collections into textures, in the
@@ -6140,6 +6644,23 @@ proc readTextureSources(a: App, sources: seq[string]) =
           app.say("Pictures left out of " & src.lastPathPart & " (they can't be read): " &
                   readFile(skipped).strip.splitLines.join("; "), true))
   for src in sources: one(src)
+
+const UiCollectionTip = "The menu's background pictures, from level 0: main menu (Oni_startup), " &
+  "splash screen, Load Game (oni_kanji) and Options. Each 640x480 picture is 6 tiles, 3 across " &
+  "(256, 256, 128 wide) and 2 down (256 high; the lower tiles' bottom 32 rows are padding). " &
+  "A built level only names them: Oni loads them from the player's own level 0. " &
+  "They don't repeat in the game: Build moves a face's texture by whole pictures into one, and " &
+  "Issues lists faces that reach past one picture (the game stretches the edge pixels there)."
+
+proc readUiTextures*(a: App) =
+  ## Extracts level 0's menu pictures for the UI backgrounds collection (quick:
+  ## 24 tiles read straight from level0_Final).
+  try:
+    let n = extractUiTextures(a.cfg)
+    if n == 0: a.say("Level 0 has no menu pictures Catwalk can read", true)
+  except CatchableError as e:
+    a.say("Couldn't read the menu pictures from level 0: " & e.msg, true)
+  a.refreshCollections()   # Thumbnails are made again too.
 
 proc addTextureSource*(a: App, path: string) =
   ## Texture Collections' Add file / Add folder: a picture file or a folder
@@ -6179,11 +6700,13 @@ proc drawTextureCollections(a: App, r: Rect) =
   proc enable(ids: seq[string]) =
     var missing: seq[int]
     var sources: seq[string]
+    var ui = false
     for id in ids:
       if id in p.textureCollections or rowOf(id) < 0: continue
       p.textureCollections.add id
       let c = a.texCollections[rowOf(id)]
-      if c.level < 0:
+      if c.level == UiLevel: ui = not c.ready
+      elif c.level == PictureLevel:
         if not c.ready: sources.add c.source
       # Extracted before the library took levels this way: its classes still join.
       elif not c.ready or (c.level > 0 and libraryBuilt() and c.level notin libraryLevels()):
@@ -6193,6 +6716,7 @@ proc drawTextureCollections(a: App, r: Rect) =
     a.thumbsLoaded = false
     if missing.len > 0: a.extractCollections(missing)
     if sources.len > 0: a.readTextureSources(sources)
+    if ui: a.readUiTextures()
   proc disable(ids: seq[string]) =
     p.textureCollections.keepItIf(it notin ids)
     p.save()
@@ -6224,14 +6748,15 @@ proc drawTextureCollections(a: App, r: Rect) =
       let rr = rect(body.x, body.y + i.float32 * rowH - scroll, body.w, rowH)
       let on = cid in pick
       ui.rect(rr, if on: colAccentDim elif ui.hover(rr): colHover else: colPanel)
-      let n = if col.level < 0 and a.loading("texsource:" & col.source): "reading..."
-              elif col.level < 0 and not fileExists(col.source) and not dirExists(col.source): "missing"
+      let n = if col.level == PictureLevel and a.loading("texsource:" & col.source): "reading..."
+              elif col.level == PictureLevel and not fileExists(col.source) and not dirExists(col.source): "missing"
               elif col.ready: &"{col.textures.len} textures"
-              elif col.level < 0: "not read yet"
+              elif col.level == PictureLevel: "not read yet"
               else: "not extracted yet"
       ui.textIn(ui.ellipsize(col.name, rr.w * 0.6), rect(rr.x + 10, rr.y, rr.w * 0.6, rowH), colText)
       ui.textIn(n, rect(rr.x + rr.w * 0.6, rr.y, rr.w * 0.4 - 10, rowH), colTextDim, FontSmall, h = RightAlign)
-      if col.level < 0: ui.tip(rr, col.source)
+      if col.level == PictureLevel: ui.tip(rr, col.source)
+      elif col.level == UiLevel: ui.tip(rr, UiCollectionTip)
       if ui.hover(rr) and ui.pressed():
         ui.consumeClick()
         let dbl = ui.countClick(id & cid) >= 2
@@ -6270,14 +6795,14 @@ proc drawTextureCollections(a: App, r: Rect) =
   # Pictures from outside the game: one file, or every picture in a folder.
   let fileR = rect(bx, by, fileW, 26)
   if ui.textButton("coll.addfile", fileR, "Add file...") and a.dialog == nil:
-    a.dialog = startDialog(dkOpenFile, "texsource", "Picture to use as textures", getHomeDir(),
+    a.dialog = startDialog(dkOpenFile, "texfile", "Picture to use as textures", a.cfg.importDir("texfile"),
                            @DirectFormats & @OniSplitFormats, "Pictures")
   ui.tip(fileR, &"A picture file as a collection of its own: PNG, JPG, BMP, GIF, QOI, PPM, TGA, DDS or TIFF. " &
                 &"Sides become powers of 2, at most {MaxTextureSide}.")
   bx += fileW + 4
   let dirR = rect(bx, by, dirW, 26)
   if ui.textButton("coll.adddir", dirR, "Add folder...") and a.dialog == nil:
-    a.dialog = startDialog(dkOpenDir, "texsource", "Folder of pictures to use as textures", getHomeDir())
+    a.dialog = startDialog(dkOpenDir, "texfolder", "Folder of pictures to use as textures", a.cfg.importDir("texfolder"))
   ui.tip(dirR, "A folder's pictures as a collection (not its subfolders'). Reload reads them again after they change.")
   bx += dirW + 4
   var picked: seq[string]   # Selected file and folder collections among the available ones.
@@ -6314,6 +6839,7 @@ proc drawTextureCollections(a: App, r: Rect) =
       if id.startsWith(SourcePrefix) and id[SourcePrefix.len .. ^1] in p.textureSources:
         sources.add id[SourcePrefix.len .. ^1]
     a.readTextureSources(sources)
+    if UiCollection in p.textureCollections: a.readUiTextures()   # Level 0 may have changed.
   ui.tip(rr, "Read the textures from disk again, and the pictures of the enabled picture files and folders")
 
 # --- sound browser ---------------------------------------------------------------------------
@@ -6429,7 +6955,7 @@ proc drawSoundBrowser(a: App, br: Rect) =
   if ui.textButton("sound.new", newR, "New ambient") and a.proj != nil and not a.busy: a.newAmbientSound()
   ui.tip(newR, "Make an ambient sound of this level's own from recordings")
   if ui.textButton("sound.import", importR, "Import") and a.dialog == nil and a.proj != nil and not a.busy:
-    a.dialog = startDialog(dkOpenFiles, "sounds", "Import sounds", getHomeDir(), @SoundFormats, "Sounds")
+    a.dialog = startDialog(dkOpenFiles, "sounds", "Import sounds", a.cfg.importDir("sounds"), @SoundFormats, "Sounds")
   ui.tip(importR, "Import sound files as recordings of this level (any format ffmpeg reads)")
   discard ui.textField("sound.filter", rect(br.x + 8, br.y + 32, max(40'f32, br.w - 80), 26), a.soundFilter,
                        "Search sounds...")
@@ -7940,7 +8466,7 @@ proc drawSkyConvert*(a: App) =
   discard ui.textField("skyconvert.file", rect(x, y, innerW - 96, 28), a.skyConvertFile)
   if ui.textButton("skyconvert.browse", rect(x + innerW - 88, y, 88, 28), "Browse...") and a.dialog == nil:
     a.dialog = startDialog(dkOpenFile, "skysource", "Source picture of the skybox",
-                           if file.len > 0: file.parentDir else: getHomeDir(),
+                           if file.len > 0: file.parentDir else: a.cfg.importDir("skysource"),
                            @DirectFormats & @OniSplitFormats, "Pictures")
   y += 40
   # Type: its list is drawn last, over what's below it, and those ignore the mouse there.
@@ -8094,6 +8620,147 @@ proc drawSkyImport*(a: App) =
     a.skyImportDir = ""
   elif choice == "cancel": a.skyImportDir = ""
   else: discard ui.tabNavigate(firstStop)
+
+# --- import map from AE --------------------------------------------------------------------
+
+proc aeMapTitle(a: App, level: int): string =
+  a.aeMapTitles.getOrDefault(level, "Level " & $level)
+
+proc aeMapFolder(a: App, level: int): string =
+  ## A free project name for an AE map: its name's words run together
+  ## ("Omega Tournament": OmegaTournament), then -Copy2, -Copy3...
+  var base = ""
+  for word in strutils.splitWhitespace(a.aeMapTitles.getOrDefault(level)):
+    var w = ""
+    for ch in word:
+      if ch in {'A'..'Z', 'a'..'z', '0'..'9', '_', '-'}: w.add ch
+    if w.len > 0: base.add w[0].toUpperAscii & w[1 .. ^1]
+  if base.len == 0: base = "Level" & $level
+  let dir = a.cfg.projectsDir
+  copyName(base, proc(name: string): bool = dirExists(dir / name) or fileExists(dir / name))
+
+proc openAeMapImport*(a: App) =
+  ## File > Import map from AE: the AE maps installed in the game folder are
+  ## looked up once, as the dialog opens.
+  a.aeMapLevels = a.cfg.aeMaps
+  a.aeMapTitles = a.cfg.levelTitles
+  a.aeMapPick = if a.aeMapLevels.len > 0: 0 else: -1
+  a.aeMapSuggested = if a.aeMapPick >= 0: a.aeMapFolder(a.aeMapLevels[0]) else: ""
+  a.aeMapName = a.aeMapSuggested
+  a.aeMapScroll = 0
+  a.aeMapOpen = true
+  a.ui.focusId = ""
+  a.ui.navId = "aemap.list"
+
+proc drawAeMapImport*(a: App) =
+  ## The AE maps (levels AE packages installed: numbered files of no original
+  ## level), one row each; Import copies the picked one into a new project, as
+  ## the welcome screen's Copy of an Oni level does. Esc or Cancel closes it.
+  if not a.aeMapOpen: return
+  const
+    (BoxW, Pad, Row) = (520'f32, 16'f32, 30'f32)
+    MaxRows = 8
+  let ui = a.ui
+  let firstStop = ui.tabStops.len
+  let levels = a.aeMapLevels
+  let listH = if levels.len > 0: min(levels.len, MaxRows).float32 * Row + 8 else: 44'f32
+  let boxH = listH + 196
+  ui.sk.pushLayer(PopupsLayer)
+  ui.rect(rect(0, 0, ui.size.x, ui.size.y), colScrim)
+  let box = rect(floor((ui.size.x - BoxW) / 2), max(0'f32, floor((ui.size.y - boxH) / 2)), BoxW, boxH)
+  ui.rect(box, colPopup)
+  ui.border(box, colBorder)
+  let x = box.x + Pad
+  let innerW = BoxW - Pad * 2
+  ui.text("Import map from AE", vec2(x, box.y + 12), colText, FontTitle)
+  ui.text("Maps AE packages installed: geometry, objects and scripts, as a project to change.",
+          vec2(x, box.y + 40), colTextDim, FontSmall)
+  var y = box.y + 64
+  let listR = rect(x, y, innerW, listH)
+  ui.rect(listR, colBackground)
+  ui.border(listR, colBorder)
+  var activate = false
+  if levels.len == 0:
+    ui.text(ui.ellipsize("No AE maps found in " & a.cfg.gameData, innerW - 20, FontSmall),
+            vec2(x + 10, y + 8), colTextDim, FontSmall)
+    ui.text("Install one with the AE Installer, then open this again.", vec2(x + 10, y + 24),
+            colTextDim, FontSmall)
+  else:
+    let focused = ui.tabStop("aemap.list", listR)
+    let app = a
+    var cells: seq[Rect]
+    let inner = rect(listR.x + 1, listR.y + 1, listR.w - 2, listR.h - 2)
+    ui.scrollArea("aemap.rows", inner, a.aeMapScroll)
+    ui.pushClip(inner)
+    ui.scrollIntoView(a.aeMapScroll)
+    var ry = inner.y + 4 - a.aeMapScroll
+    for i, n in levels:
+      let r = rect(inner.x + 4, ry, inner.w - 8, Row)
+      cells.add r
+      let sel = i == app.aeMapPick
+      let hov = ui.hover(r) and ui.mouse.inside(inner)
+      if sel or hov: ui.rect(r, if sel: colAccentDim else: colHover)
+      let tag = "level " & $n
+      let tagW = ui.textSize(tag, FontSmall).x
+      ui.textIn(ui.ellipsize(app.aeMapTitle(n), r.w - tagW - 30), rect(r.x + 8, r.y, r.w - tagW - 24, r.h), colText)
+      ui.text(tag, vec2(r.x + r.w - tagW - 8, r.y + 8), colTextDim, FontSmall)
+      if hov and ui.pressed():
+        ui.consumeClick()
+        app.aeMapPick = i
+      ry += Row
+    var cursor = max(a.aeMapPick, 0)
+    if ui.listNav("aemap.list", inner, cells, cursor, horizontal = false): a.aeMapPick = cursor
+    let contentH = levels.len.float32 * Row + 8
+    if ui.hover(inner) and not ui.scrollConsumed: a.aeMapScroll += ui.wheelNotches * Row * 3
+    a.aeMapScroll = clamp(a.aeMapScroll, 0, max(0, contentH - inner.h))
+    ui.popClip()
+    ui.scrollbar("aemap.rows", inner, a.aeMapScroll, contentH)
+    if focused:
+      if a.aeMapPick in 0 ..< cells.len: ui.cursorRing(cells[a.aeMapPick])
+      if ui.navActivate("aemap.list"): activate = true
+  # The suggested name follows the picked map; one the user typed stays.
+  if a.aeMapPick in 0 ..< levels.len and a.aeMapName == a.aeMapSuggested and ui.focusId != "aemap.name":
+    let next = a.aeMapFolder(levels[a.aeMapPick])
+    if next != a.aeMapSuggested:
+      a.aeMapSuggested = next
+      a.aeMapName = next
+  y += listH + 14
+  ui.text("Project name", vec2(x, y), colTextDim, FontSmall)
+  let ev = ui.textField("aemap.name", rect(x, y + 18, innerW, 28), a.aeMapName)
+  let name = a.aeMapName.strip
+  let taken = name.len > 0 and (dirExists(a.cfg.projectsDir / name) or fileExists(a.cfg.projectsDir / name))
+  let badName = name.contains({'/', '\\'})
+  if taken: ui.text("A project with this name already exists", vec2(x, y + 50), colError, FontSmall)
+  elif badName: ui.text("A project name can't have / or \\ in it", vec2(x, y + 50), colError, FontSmall)
+  let by = box.y + box.h - 46
+  let ready = a.aeMapPick in 0 ..< levels.len and name.len > 0 and not taken and not badName and not a.busy
+  let enter = ui.window.buttonPressed[KeyEnter] or ui.window.buttonPressed[NumpadEnter]
+  var choice = ""
+  let importR = rect(box.x + box.w - 200, by, 88, 30)
+  if ready:
+    if ui.textButton("aemap.ok", importR, "Import", primary = true) or activate or
+       (enter and eeCommitted in ev): choice = "ok"
+  else:
+    ui.rect(importR, colPanel)
+    ui.border(importR, colBorder)
+    ui.textIn("Import", importR, colTextDisabled, h = CenterAlign)
+  if ui.textButton("aemap.cancel", rect(box.x + box.w - 104, by, 88, 30), "Cancel") or
+     (ui.window.buttonPressed[KeyEscape] and choice.len == 0):
+    choice = "cancel"
+  ui.sk.popLayer()
+  ui.captured = true
+  if choice.len == 0:
+    discard ui.tabNavigate(firstStop)
+    return
+  a.aeMapOpen = false
+  ui.focusId = ""
+  ui.navId = ""
+  if choice == "ok":
+    let level = levels[a.aeMapPick]
+    let app = a
+    a.whenSaved(proc() =
+      app.closeProject()
+      app.importLevel(level, name))
 
 # --- ambient sound editor ------------------------------------------------------------------
 

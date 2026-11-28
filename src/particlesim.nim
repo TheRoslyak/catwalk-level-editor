@@ -525,7 +525,7 @@ type
     axes*: array[3, Vec3]
     decalScale*: Vec2
     flags*: int
-    started*: bool   ## Its script starts it at load (AutoStartTag): it gets Start too.
+    started*: bool   ## A script starts it (AutoStartTag, or a trigger volume's): it gets Start too.
     spin*: float32   ## Its group's seconds per turn, 0 = none.
     pivot*: Vec3     ## On its group's axis.
 

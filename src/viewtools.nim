@@ -15,6 +15,8 @@ import std/[strutils, strformat, math, tables, sets, algorithm, sequtils, times,
 import silky, vmath, bumpy, pixie
 import theme, ui, menutree
 import levelobjects, camera, render, geometry, geomops, appstate, presets, library, objtemplates, sky, project
+import screenshot
+import spinextrude
 from music import hasSoundCache
 from particlesim import hasParticleCache
 
@@ -966,12 +968,13 @@ proc planeOfFace(g: Geometry, planes: seq[Plane], fi: int): int =
 
 # --- shapes -------------------------------------------------------------------------------------
 
-proc shapeSolids*(shape: ShapeKind, lo, hi: Vec3, sides: int, steps: int, dir: Vec3): seq[seq[Plane]] =
-  ## Brushes for the shape tool, filling the box lo..hi (Y is up).
+proc shapePlanes(shape: ShapeKind, lo, hi: Vec3, sides: int, steps: int, dir: Vec3): seq[seq[Plane]] =
+  ## The cuboid, cone and stairs brushes filling the box lo..hi (Y is up).
   case shape
   of shCuboid: result.add boxPlanes(lo, hi)
-  of shCylinder, shCone:
-    let n = clamp(sides, 3, 64)
+  of shCylinder: discard   # cylinderSolids: TrenchBroom's
+  of shCone:
+    let n = clamp(sides, 3, 96)
     let c = (lo + hi) / 2
     let (rx, rz) = ((hi.x - lo.x) / 2, (hi.z - lo.z) / 2)
     var ring: seq[Vec3]
@@ -979,32 +982,79 @@ proc shapeSolids*(shape: ShapeKind, lo, hi: Vec3, sides: int, steps: int, dir: V
       let t = (k.float32 + 0.5) / n.float32 * 2 * PI
       ring.add vec3(c.x + rx * cos(t), lo.y, c.z + rz * sin(t))
     var planes = @[plane(vec3(0, -1, 0), lo)]
-    if shape == shCylinder: planes.add plane(vec3(0, 1, 0), hi)
     let apex = vec3(c.x, hi.y, c.z)
     for k in 0 ..< n:
       let (p, q) = (ring[k], ring[(k + 1) mod n])
-      var nn = if shape == shCylinder: (q - p).cross(vec3(0, 1, 0)) else: (q - p).cross(apex - p)
+      var nn = (q - p).cross(apex - p)
       if nn.dot((p + q) / 2 - vec3(c.x, (p.y + q.y) / 2, c.z)) < 0: nn = -nn
       if nn.length > 1e-5: planes.add plane(nn.normalize, p)
     result.add planes
-  of shStairs:
-    let n = clamp(steps, 1, 64)
-    # Steps climb along the longer horizontal side, toward where the drag went.
+  of shStairs: discard   # stairsShape: its own faces and flags
+
+proc shapeCircleOf*(a: App): CircleShape =
+  CircleShape(mode: a.shapeCircle, sides: a.shapeSides.int, precision: a.shapePrecision)
+
+proc shapeKey*(a: App, lo, hi, dir: Vec3): string =
+  ## Everything shapeSolids depends on.
+  &"{a.shape} {lo} {hi} {dir} {a.shapeSides} {a.shapeSteps} {a.shapeClimb} {a.shapeAxis} " &
+    &"{a.shapeCircle} {a.shapePrecision} {a.shapeHollow} {a.shapeThickness} {a.shapeFan}"
+
+const ClimbNames* = ["Longer side", "+X", "-X", "+Z", "-Z"]
+  ## Stairs: which way the steps go up (App.shapeClimb).
+
+proc stairsClimb*(a: App, lo, hi, dir: Vec3): (int, bool) =
+  ## The axis the stairs climb along (0 X, 2 Z) and whether toward +. Longer
+  ## side: along the box's longer horizontal side, toward where dir points.
+  case a.shapeClimb
+  of 1: (0, true)
+  of 2: (0, false)
+  of 3: (2, true)
+  of 4: (2, false)
+  else:
     let along = if hi.x - lo.x >= hi.z - lo.z: 0 else: 2
-    let up = dir[along] >= 0
-    let len = hi[along] - lo[along]
-    let h = hi.y - lo.y
-    for i in 0 ..< n:
-      var l = lo
-      var u = hi
-      u.y = lo.y + h * (i + 1).float32 / n.float32
-      if up:
-        l[along] = lo[along] + len * i.float32 / n.float32
-        u[along] = lo[along] + len * (i + 1).float32 / n.float32
-      else:
-        l[along] = hi[along] - len * (i + 1).float32 / n.float32
-        u[along] = hi[along] - len * i.float32 / n.float32
-      result.add boxPlanes(l, u)
+    (along, dir[along] >= 0)
+
+type ShapeParts* = object
+  ## What a shape makes: brushes, each face with flags of its own on top of the
+  ## new faces' (none when flags is empty), and lone faces (a stair ramp).
+  solids*: seq[SolidPolys]
+  flags*: seq[seq[uint32]]
+  surfaces*: seq[seq[Vec3]]
+  surfaceFlags*: seq[uint32]
+  note*: string    ## Said once made (stairs too steep to walk).
+
+proc shapeParts*(a: App, lo, hi, dir: Vec3): (ShapeParts, string) =
+  ## What the chosen shape makes filling the box lo..hi, and why there's
+  ## nothing when there's nothing. The cylinder is TrenchBroom's (axis, circle
+  ## shape, hollow walls); dir is the drag's (stairs climb toward it).
+  var parts: ShapeParts
+  case a.shape
+  of shCylinder:
+    let (solids, err) = cylinderSolids(lo, hi, a.shapeAxis, a.shapeCircleOf, a.shapeHollow,
+                                       a.shapeThickness, a.shapeFan)
+    parts.solids = solids
+    return (parts, err)
+  of shStairs:
+    let (along, up) = a.stairsClimb(lo, hi, dir)
+    let st = stairsShape(lo, hi, a.shapeSteps.int, along, up)
+    parts.solids = st.steps
+    parts.flags = st.stepFlags
+    parts.surfaces = st.walk
+    parts.surfaceFlags = st.walkFlags
+    if st.tooSteep:
+      parts.note = "too steep to walk up (characters stand on slopes up to 60°), so the steps " &
+                   "are solid: characters jump them"
+  else:
+    for planes in shapePlanes(a.shape, lo, hi, a.shapeSides.int, a.shapeSteps.int, dir):
+      var polys: SolidPolys
+      for (_, poly) in solidFromPlanes(planes): polys.add poly
+      parts.solids.add polys
+  (parts, "")
+
+proc shapeSolids*(a: App, lo, hi, dir: Vec3): (seq[SolidPolys], string) =
+  ## The brushes of the chosen shape filling the box lo..hi, each as its faces.
+  let (parts, err) = a.shapeParts(lo, hi, dir)
+  (parts.solids, err)
 
 # --- brush tool shape ---------------------------------------------------------------------------
 
@@ -1131,6 +1181,11 @@ proc clipPreview(a: App): ClipPreview =
 
 proc drawExtent(a: App): (Vec3, Vec3) = a.drag.extent
 
+proc spinPreview*(a: App): tuple[geo: Geometry, err: string]
+proc spinPreviewKey(a: App): string
+proc spinFaceList*(a: App): seq[int]
+proc spinAxisVec*(a: App): Vec3
+
 proc updatePreview(a: App) =
   ## The brushes being drawn or assembled, textured as they will be once
   ## created (TrenchBroom draws them like that, see render.PreviewTint).
@@ -1139,15 +1194,13 @@ proc updatePreview(a: App) =
   let attr = a.newFaceAttr
   if a.geo != nil and a.drag.kind == dkDraw:
     let (lo, hi) = a.drawExtent
-    let solids = shapeSolids(a.shape, lo, hi, a.shapeSides.int, a.shapeSteps.int, a.drag.axis)
-    key = "draw " & $solids & $attr
+    key = "draw " & a.shapeKey(lo, hi, a.drag.axis) & $attr
     if key != a.rend.previewKey:
-      # As createShape makes them.
+      # As createShape makes them (none when the shape can't be made: TrenchBroom
+      # clears the brushes then).
       g = Geometry()
-      for planes in solids:
-        var attrs: seq[FaceAttr]
-        for _ in planes: attrs.add attr
-        discard g.addSolid(planes, attrs, a.densityFn)
+      let (solids, _) = a.shapeSolids(lo, hi, a.drag.axis)
+      for polys in solids: discard g.addPolys(polys, attr, a.densityFn)
   elif a.geo != nil and a.tool == toolBrush:
     let s = a.assembleShape
     if s.planes.len > 0:
@@ -1156,6 +1209,10 @@ proc updatePreview(a: App) =
         # As createAssembled makes it.
         g = Geometry()
         discard g.addHull(s.pts, attr, a.densityFn)
+  elif a.geo != nil and a.tool == toolSpin:
+    # As applySpin makes them, textured.
+    key = a.spinPreviewKey
+    if key.len > 0 and key != a.rend.previewKey: g = a.spinPreview.geo
   if key != a.rend.previewKey:
     let app = a
     a.rend.setPreview(key, g, proc(n: string): string = app.texturePath(n))
@@ -1239,8 +1296,10 @@ proc buildOverlays*(a: App) =
     let (hasModel, model) = (ol.hasModel, ol.model)
     if hasModel:
       let t = objectMatrix(o.pos, o.rot)
+      let noPhoto = a.photoNoKonoko and o.tag == "CHAR" and
+                    o.node.xpath("OSD/Class").str.strip.cmpIgnoreCase("konoko_generic") == 0
       for part in model.parts:
-        r.modelInstances.add ModelInstance(path: model.path, base: libraryDir(),
+        r.modelInstances.add ModelInstance(path: model.path, base: libraryDir(), noPhoto: noPhoto,
           transform: cast[M4](t * part),
           tint: (if o.selected: vec4(1, 0.6, 0.6, 1) else: vec4(1, 1, 1, 1)),
           wire: (if o.selected: sel(rgba(255, 110, 110, 200)) else: [l.col[0], l.col[1], l.col[2], 120'u8]))
@@ -1337,6 +1396,7 @@ proc buildOverlays*(a: App) =
         r.overlayLines.faceOutline(a.geo, a.geo.faces[fi], rgba(255, 220, 40))
     for (_, p, q) in a.cutHover: r.overlayLines.line(p, q, rgba(255, 220, 40))
     for (p, q) in a.drag.cutLines: r.overlayLines.line(p, q, rgba(255, 220, 40))
+    for (p, q) in a.drag.cutSnapped: r.overlayLines.line(p, q, rgba(60, 220, 255))
     if a.drag.kind in {dkExtrude, dkSlide, dkSplit, dkStamp} and a.drag.face >= 0 and
        a.drag.geoBefore != nil:
       # The dragged faces where they are now: found by plane, as rebuilding a
@@ -1368,9 +1428,9 @@ proc buildOverlays*(a: App) =
   of dkDraw:
     # Edges in the selection's color; the faces are the textured preview (updatePreview).
     let (lo, hi) = a.drawExtent
-    let dir = a.drag.axis
-    for planes in shapeSolids(a.shape, lo, hi, a.shapeSides.int, a.shapeSteps.int, dir):
-      for (_, poly) in solidFromPlanes(planes):
+    let (parts, _) = a.shapeParts(lo, hi, a.drag.axis)
+    for polys in parts.solids & parts.surfaces.mapIt(@[it]):
+      for poly in polys:
         for k in 0 ..< poly.len:
           r.overlayLines.line(poly[k], poly[(k + 1) mod poly.len], rgba(255, 70, 70))
   of dkMove, dkHandles, dkGizmo:
@@ -1412,6 +1472,18 @@ proc buildOverlays*(a: App) =
         for p in [o[0], o[k], o[k + 1]]: r.overlayTris.add FlatVert(pos: p, col: fill)
   if a.tool == toolScale and sok and not a.objScaleShown:
     r.overlayLines.wireBox(boxCorners((slo + shi) / 2, (shi - slo) / 2, 0), rgba(160, 140, 255))
+  if a.tool == toolSpin and a.geo != nil:
+    # The axis through the anchor, past the faces either way, and the
+    # brushes' edges (their faces are the textured preview, updatePreview).
+    if a.spinAnchorSet:
+      var reach = 64'f32
+      for fi in a.spinFaceList:
+        for v in a.geo.faces[fi].verts: reach = max(reach, (a.geo.points[v] - a.spinAnchor).length + 32)
+      let ax = a.spinAxisVec
+      r.overlayLines.line(a.spinAnchor - ax * reach, a.spinAnchor + ax * reach, axisColor(a.spinAxis))
+    let pv = a.spinPreview.geo
+    if pv != nil:
+      for f in pv.faces: r.overlayLines.faceOutline(pv, f, rgba(255, 70, 70))
   a.updatePreview()
 
 proc buildGrid(a: App, vi: int, body: Rect) =
@@ -1481,7 +1553,7 @@ proc drawViews*(a: App) =
     if v.rect.w < 2: continue
     let b = v.viewBody
     a.buildGrid(i, b)
-    let bg = if v.cam.kind == vk3D: vec4(0.05, 0.055, 0.065, 1) else: vec4(0.08, 0.085, 0.095, 1)
+    let bg = if v.cam.kind == vk3D: View3DBackground else: vec4(0.08, 0.085, 0.095, 1)
     a.rend.drawView(v.cam, int32(b.x * s), int32(b.y * s), int32(b.w * s), int32(b.h * s),
                     fb.y, bg, opts)
   endViews(fb.x, fb.y)
@@ -1715,6 +1787,23 @@ proc drawViewHeader(a: App, vi: int, h: Rect, hot: bool) =
       else: "Wireframe: edges only. Press again for Lit Wireframe: edges in their vertex lighting colors"
     if a.headerButton(next(), (if isAlt: altIcon else: icon), mode in [m, alt], tip, isAlt):
       a.opts.mode = if mode == m: alt elif mode == alt: m else: m
+  if kind == vk3D:
+    # Take Photo, on the right (after the render modes when the view is narrow).
+    let pr = rect(max(x + 7, h.x + h.w - 4 - bw), h.y + 3, bw, h.h - 6)
+    let photoClicked = a.headerButton(pr, "camera", false,
+                      "Take Photo: this view as the game draws it (no grid, selection, gizmos or " &
+                      "editor-only faces), saved as the project's preview.png. Build puts it next to " &
+                      "the level: Arklite shows it as the map's picture on the Join page. Right click " &
+                      "to choose what it leaves out",
+                      disabled = a.proj == nil)
+    # Dashed while it leaves something out (as Gizmos with some types hidden).
+    a.partsOutline(pr, a.photoNoKonoko, false)
+    if photoClicked:
+      let app = a
+      a.afterFrame.add proc() = app.takePhoto(vi)
+    elif a.proj != nil and ui.hover(pr) and ui.pressed(MouseRight):
+      a.ctx = CtxMenu(pos: ui.mouse, view: -1, face: -1, photo: true)
+      a.menuSys.openContext(ui.mouse)
   ui.popClip()
 
 const
@@ -1837,6 +1926,21 @@ proc drawViewOverlays*(a: App) =
           ui.chip(fmtVec(a.rotCenter), c + vec2(0, -20))
         if a.drag.kind == dkRotate and a.drag.view == i:
           ui.chip(fmtNum(a.drag.angle) & "°", c + vec2(0, 22))
+    # Spin extrude: the anchor, and where a click would put it.
+    if a.tool == toolSpin:
+      let dragging = a.drag.kind == dkSpinAnchor
+      if hot and not dragging and a.drag.kind == dkNone and a.spinHover.ok and a.spinHover.view == i and
+         not (a.spinAnchorSet and (a.spinHover.pos - a.spinAnchor).length < 1e-4):
+        let (ok, q) = a.toScreen(i, a.spinHover.pos)
+        if ok:
+          ui.uiCircle(q, 6, pm(255, 220, 40, 220), 1.5)
+          ui.chip(fmtVec(a.spinHover.pos), q + vec2(0, -20))
+      if a.spinAnchorSet:
+        let (ok, c) = a.toScreen(i, a.spinAnchor)
+        if ok:
+          ui.uiCircle(c, 9, axisColor(a.spinAxis).toUi, 2)
+          ui.uiCircle(c, 5, pm(255, 220, 40), filled = true)
+          if dragging and a.drag.view == i: ui.chip(fmtVec(a.spinAnchor), c + vec2(0, -22))
     # Furniture scale gizmo.
     if a.objScaleShown:
       let dragging = a.drag.kind == dkScaleObj
@@ -2092,6 +2196,113 @@ proc snapOnFace(a: App, p: Vec3, fi: int): Vec3 =
     if j != k: s -= pl.n[j] * result[j]
   result[k] = s / pl.n[k]
 
+# --- spin extrude -----------------------------------------------------------------------------
+
+const SpinSnapPx = 12'f32  ## How near on screen a corner pulls the spin anchor onto it.
+
+proc spinFaceList*(a: App): seq[int] =
+  ## The faces Spin extrude turns: the selected ones, in order.
+  if a.geo == nil: return
+  for fi in a.selFaces:
+    if fi in 0 ..< a.geo.faces.len: result.add fi
+  result.sort
+
+proc spinAxisVec*(a: App): Vec3 =
+  result[clamp(a.spinAxis, 0, 2)] = 1
+
+proc setSpinAnchor*(a: App, p: Vec3) =
+  a.spinAnchor = p
+  a.spinAnchorSet = true
+  a.spinAnchorText = fmtVec(p)
+
+proc spinAnchorAt*(a: App, vi: int, m: Vec2): (bool, Vec3) =
+  ## Where a click puts the spin anchor: the corner nearest the mouse within
+  ## SpinSnapPx, of the selected faces, their pieces and the face under the
+  ## mouse (a rail's inner corner); else in 3D on the face under the mouse,
+  ## snapped to the grid on its plane, or in 2D on the view plane through the
+  ## selected faces, snapped.
+  if a.geo == nil: return
+  let g = a.geo
+  let faces = a.spinFaceList
+  let (hit, hp) = a.faceUnder(vi, m)
+  var pieces: HashSet[int32]
+  var cands: seq[int]
+  for fi in faces:
+    cands.add fi
+    if g.faces[fi].piece >= 0: pieces.incl g.faces[fi].piece
+  if hit >= 0:
+    cands.add hit
+    if g.faces[hit].piece >= 0: pieces.incl g.faces[hit].piece
+  for pc in pieces: cands.add a.facesOfPiece(pc)
+  var best = SpinSnapPx
+  var seen: HashSet[int32]
+  for fi in cands:
+    for v in g.faces[fi].verts:
+      if seen.containsOrIncl(v): continue
+      let (ok, s) = a.toScreen(vi, g.points[v])
+      if ok and (s - m).length <= best:
+        best = (s - m).length
+        result = (true, g.points[v])
+  if result[0]: return
+  if a.is3D(vi):
+    if hit < 0: return
+    return (true, a.snapOnFace(hp, hit))
+  var depth = a.focus2D
+  if faces.len > 0:
+    var c = vec3(0, 0, 0)
+    var n = 0
+    for fi in faces:
+      for v in g.faces[fi].verts:
+        c += g.points[v]
+        inc n
+    depth = c / n.float32
+  result = (true, a.snapV(a.pointOnView(vi, m, depth)))
+
+var spinCache: tuple[key: string, geo: Geometry, err: string]
+
+proc spinPreview*(a: App): tuple[geo: Geometry, err: string] =
+  ## The brushes Apply would make, in a geometry of their own, or why it can't.
+  if a.geo == nil or a.tool != toolSpin: return
+  let faces = a.spinFaceList
+  if faces.len == 0: return (nil, "Select the faces to spin (Shift+click)")
+  if not a.spinAnchorSet: return (nil, "Click a corner or a face to place the anchor")
+  let key = &"{cast[uint](a.geo)} {a.geo.version} {faces} {a.spinAnchor} {a.spinAxis} {a.spinAngle} {a.spinSegments}"
+  if key != spinCache.key:
+    let g = Geometry()
+    let (_, err) = a.geo.spinFaces(faces, a.spinAnchor, a.spinAxisVec, a.spinAngle,
+                                   a.spinSegments.int, a.densityFn, g)
+    spinCache = (key, (if err.len == 0: g else: nil), err)
+  (spinCache.geo, spinCache.err)
+
+proc spinPreviewKey(a: App): string =
+  if a.spinPreview.geo != nil: "spin " & spinCache.key else: ""
+
+proc applySpin*(a: App) =
+  ## Apply (Enter): the brushes, one undo step; they're selected after. One
+  ## group when there are several, Group is on and their faces' pieces are in
+  ## none (else they join those groups, as split and stamp do).
+  let (pv, err) = a.spinPreview
+  if pv == nil:
+    if err.len > 0: a.say("Could not spin extrude: " & err, true)
+    return
+  let faces = a.spinFaceList
+  let before = a.geo.clone
+  let (made, err2) = a.geo.spinFaces(faces, a.spinAnchor, a.spinAxisVec, a.spinAngle,
+                                     a.spinSegments.int, a.densityFn, a.geo)
+  if err2.len > 0:
+    a.say("Could not spin extrude: " & err2, true)
+    return
+  var grouped = false
+  if a.shapeGroup and made.len > 1 and made.allIt(a.geo.pieces[it].group == 0):
+    a.groupNewPieces(made, "Spin extrude")
+    grouped = a.proj != nil
+  a.push geoCmd("Spin extrude", before, a.geo)
+  a.clearSelection()
+  for pc in made: a.selPieces.incl pc
+  let axis = ["X", "Y", "Z"][clamp(a.spinAxis, 0, 2)]
+  a.say &"Spin extrude: {faces.len} face(s) turned {fmtNum(a.spinAngle.float32)}° about {axis} " &
+        &"in {a.spinSegments.int} segment(s), {made.len} brush(es)" & (if grouped: " (grouped)" else: "")
+
 proc startGeometryDrag(a: App, kind: DragKind, vi: int, mouse: Vec2, world: Vec3,
                        points: HashSet[int32]) =
   a.drag = Drag(kind: kind, view: vi, startMouse: mouse, startWorld: world, startTime: epochTime(),
@@ -2158,6 +2369,10 @@ proc cancelDrag*(a: App) =
   of dkPlace:
     if d.placed != nil: a.undo()
   of dkRotateCenter: a.rotCenter = d.startWorld
+  of dkSpinAnchor:
+    a.spinAnchor = d.startWorld
+    a.spinAnchorSet = d.anchorWasSet
+    a.spinAnchorText = if d.anchorWasSet: fmtVec(d.startWorld) else: ""
   of dkClipNew, dkClipPoint: a.clipPoints = d.clipBefore
   of dkBox: a.selHandles = d.handlesBefore
   else:
@@ -2436,21 +2651,100 @@ proc csg*(a: App, op: string) =
   for pc in kept ..< tail: a.selPieces.incl pc.int32
   a.say "CSG " & op & cutNote
 
-proc createShape(a: App, lo, hi: Vec3, dir: Vec3) =
-  if a.geo == nil: return
-  if hi.x - lo.x < 0.5 or hi.y - lo.y < 0.5 or hi.z - lo.z < 0.5: return
+proc addShapeBrushes(a: App, parts: ShapeParts, attr: FaceAttr): seq[int32] =
+  ## The shape's brushes and faces, textured as attr; grouped when there are
+  ## several and Group is on (TrenchBroom's GroupBrushesCreatedByShapeTool).
+  for i, polys in parts.solids:
+    let first = a.geo.faces.len
+    let pc = a.geo.addPolys(polys, attr, a.densityFn)
+    if pc < 0: continue
+    result.add pc
+    if i < parts.flags.len:
+      for k, f in parts.flags[i]:
+        if first + k < a.geo.faces.len: a.geo.faces[first + k].flags = a.geo.faces[first + k].flags or f
+  for i, poly in parts.surfaces:
+    var at = attr
+    if i < parts.surfaceFlags.len: at.flags = at.flags or parts.surfaceFlags[i]
+    let pc = a.geo.addSurface(poly, at, a.densityFn)
+    if pc >= 0: result.add pc
+  if a.shapeGroup and result.len > 1: a.groupNewPieces(result, $a.shape)
+
+proc shapeNote(a: App, lo, hi: Vec3, made: int): string =
+  result = &"{a.shape} {fmtNum(hi.x - lo.x)} × {fmtNum(hi.y - lo.y)} × {fmtNum(hi.z - lo.z)}"
+  if made > 1: result &= &", {made} brushes" & (if a.shapeGroup and a.proj != nil: " (grouped)" else: "")
+
+proc createShape*(a: App, lo, hi: Vec3, dir: Vec3, attr: FaceAttr): string =
+  ## The shape filling lo..hi as the shape tool makes it, textured as attr;
+  ## why there's none when there's none.
+  if a.geo == nil: return "no geometry"
+  if hi.x - lo.x < 0.5 or hi.y - lo.y < 0.5 or hi.z - lo.z < 0.5: return "the box is flat"
+  let (parts, err) = a.shapeParts(lo, hi, dir)
+  if err.len > 0:
+    a.say(&"Could not create the {($a.shape).toLowerAscii}: {err}", true)
+    return err
   let before = a.geo.clone
-  var made: seq[int32]
-  for planes in shapeSolids(a.shape, lo, hi, a.shapeSides.int, a.shapeSteps.int, dir):
-    var attrs: seq[FaceAttr]
-    for _ in planes: attrs.add a.newFaceAttr
-    let pc = a.geo.addSolid(planes, attrs, a.densityFn)
-    if pc >= 0: made.add pc
-  if made.len == 0: return
+  let made = a.addShapeBrushes(parts, attr)
+  if made.len == 0:
+    a.geo = before
+    return "it has no volume"
   a.push geoCmd("Create " & ($a.shape).toLowerAscii, before, a.geo)
   a.clearSelection()
   for pc in made: a.selPieces.incl pc
-  a.say &"{a.shape} {fmtNum(hi.x - lo.x)} × {fmtNum(hi.y - lo.y)} × {fmtNum(hi.z - lo.z)}"
+  a.say a.shapeNote(lo, hi, made.len) & (if parts.note.len > 0: ": " & parts.note else: "")
+
+proc canApplyShape*(a: App): bool =
+  ## Apply in the shape options: whole brushes or objects are selected
+  ## (TrenchBroom: selection().hasNodes(); faces alone don't count).
+  a.geo != nil and a.tool == toolSelect and (a.selPieces.len > 0 or a.selection.len > 0)
+
+proc applyShapeParameters*(a: App) =
+  ## Apply: the selection is replaced by the chosen shape filling its bounds,
+  ## with the current options (TrenchBroom's "Apply shape parameters": remove
+  ## the selected nodes, create the brushes, group them). One undo step. Unlike
+  ## TrenchBroom, which deletes the selection even when the shape fails,
+  ## nothing changes then.
+  if not a.canApplyShape: return
+  let sel = a.selection
+  var lo = vec3(Inf.float32)
+  var hi = vec3(-Inf.float32)
+  for o in sel:
+    let (l, h) = o.pickBox
+    lo = min(lo, l)
+    hi = max(hi, h)
+  for f in a.geo.faces:
+    if f.piece in a.selPieces:
+      for v in f.verts:
+        lo = min(lo, a.geo.points[v])
+        hi = max(hi, a.geo.points[v])
+  let name = ($a.shape).toLowerAscii
+  if not (lo.x <= hi.x) or hi.x - lo.x < 0.5 or hi.y - lo.y < 0.5 or hi.z - lo.z < 0.5:
+    a.say(&"Could not apply the {name}: the selection's bounds are flat", true)
+    return
+  # Stairs climb toward +X or +Z here, there being no drag.
+  let (parts, err) = a.shapeParts(lo, hi, vec3(1, 0, 1))
+  if err.len > 0 or not parts.solids.anyIt(it.len >= 4):
+    a.say(&"Could not apply the {name}: " & (if err.len > 0: err else: "it has no volume"), true)
+    return
+  let before = a.geo.clone
+  var c = Cmd(label: "Apply shape parameters", kind: ckRemove, objs: sel, geoBefore: before)
+  var gone: HashSet[int]
+  for i, f in a.geo.faces:
+    if f.piece in a.selPieces: gone.incl i
+  a.geo.removeFaces(gone)
+  for o in sel:
+    c.indices.add o.detach()
+    o.selected = false
+    let k = a.objects.find(o)
+    if k >= 0: a.objects.delete k
+    if o.objectCode != -1:
+      a.geo.removeFaces(toHashSet(a.geo.objectFaces(o.objectCode)))
+  let made = a.addShapeBrushes(parts, a.newFaceAttr)
+  c.geoAfter = a.geo.clone
+  a.push c
+  a.clearSelection()
+  for pc in made: a.selPieces.incl pc
+  a.fieldObj = nil
+  a.say a.shapeNote(lo, hi, made.len) & (if parts.note.len > 0: ": " & parts.note else: "")
 
 proc createAssembled*(a: App) =
   ## Brush tool: the convex hull of the placed points becomes a brush (Enter).
@@ -2496,10 +2790,24 @@ proc deleteHandles*(a: App): bool =
   a.push geoCmd("Delete corners", before, a.geo)
   true
 
-proc copyTextureTo(a: App, src, fi: int, m: UVMap, textureOnly: bool, wrap = false) =
-  ## The source face's texture (and, unless textureOnly, its flags, tint and
-  ## alignment) onto face fi. wrap (Alt+Shift) folds the alignment about the
-  ## edge the two faces' planes meet on, so it runs on around corners.
+proc copyShift(a: App, src, fi: int): Vec3 =
+  ## How far the source's alignment moves before it goes onto face fi: not at
+  ## all when the faces meet, so the texture runs on across the seam (as in
+  ## TrenchBroom); otherwise center onto center, so a face elsewhere shows the
+  ## same part of the texture as the source rather than wherever the
+  ## source's mapping happens to reach (a strip of a texture used as trim
+  ## would land on another part of the texture).
+  let (sf, tf) = (a.geo.faces[src], a.geo.faces[fi])
+  if a.geo.facesTouch(sf, tf): vec3(0, 0, 0) else: a.geo.center(tf) - a.geo.center(sf)
+
+proc copyTextureTo(a: App, src, fi: int, m: UVMap, textureOnly: bool, wrap = false,
+                   shift = vec3(0, 0, 0)) =
+  ## The source face's texture (and, unless textureOnly, its flags, tint, unlit,
+  ## emissive light and alignment) onto face fi. The alignment first moves by shift (copyShift).
+  ## On a face at an angle it turns in 90° steps to suit that face and meets
+  ## the source's along the line their planes share (TrenchBroom's projection);
+  ## wrap (Alt+Shift) instead folds it about that line, so it runs on around
+  ## corners at any angle.
   if fi == src: return
   let sf = a.geo.faces[src]
   if textureOnly:
@@ -2508,29 +2816,62 @@ proc copyTextureTo(a: App, src, fi: int, m: UVMap, textureOnly: bool, wrap = fal
     a.geo.faces[fi].texture = sf.texture
     a.geo.faces[fi].flags = sf.flags
     a.geo.faces[fi].untint = sf.untint
-    let n = a.geo.normal(a.geo.faces[fi])
-    let m = if wrap: m.wrapUVMap(a.geo.facePlane(sf), a.geo.facePlane(a.geo.faces[fi])) else: m
+    a.geo.faces[fi].light = sf.light
+    let tf = a.geo.faces[fi]
+    let n = a.geo.normal(tf)
+    let (sp, dp) = (a.geo.facePlane(sf).moved(shift), a.geo.facePlane(tf))
+    let m = if wrap: m.moved(shift).wrapUVMap(sp, dp)
+            else: m.moved(shift).projectUVMap(sp, dp, a.geo.center(tf))
     if m.ok and abs(m.n.dot(n)) > 0.999:
       for k, v in a.geo.faces[fi].verts: a.geo.faces[fi].uvs[k] = m.mapUV(a.geo.points[v])
     else:
       a.geo.projectUVs(fi, a.density(sf.texture))
 
-proc transferTexture(a: App, target: seq[int], textureOnly: bool, label: string, wrap = false) =
+proc transferTexture(a: App, target: seq[int], textureOnly: bool, label: string, wrap = false,
+                     anchor = -1) =
   ## Alt+click: the selected face's texture (and alignment) onto other faces.
+  ## They all take the alignment moved one way: none when any of them meets
+  ## the source, else as copyShift moves it onto anchor (the clicked face).
   if a.geo == nil or a.selFaces.len != 1: return
   var src = -1
   for fi in a.selFaces: src = fi
   let m = a.geo.uvMapOf(a.geo.faces[src])
+  var shift = vec3(0, 0, 0)
+  if anchor >= 0 and not target.anyIt(it != src and a.geo.facesTouch(a.geo.faces[src], a.geo.faces[it])):
+    shift = a.copyShift(src, anchor)
   let before = a.geo.clone
-  for fi in target: a.copyTextureTo(src, fi, m, textureOnly, wrap)
+  for fi in target: a.copyTextureTo(src, fi, m, textureOnly, wrap, shift)
   a.geo.bump()
   a.push geoCmd(label, before, a.geo)
+
+proc wrapPaint(a: App, fi: int) =
+  ## Alt+Shift+drag onto face fi: it takes its alignment from the latest painted
+  ## face (or the source) it shares an edge with, else the latest one. Over a
+  ## shared edge the alignment first turns as the strip of faces does there
+  ## (wrapAcross), so the texture follows a curve; then it folds onto fi like
+  ## TrenchBroom's wrap.
+  if a.drag.wrapChain.len == 0:
+    a.drag.wrapChain.add (a.drag.face, a.drag.maps[0], vec3(0, 0, 0))
+  let tf = a.geo.faces[fi]
+  var k = a.drag.wrapChain.high
+  var edge = (false, vec3(0, 0, 0), vec3(0, 0, 0))
+  for j in countdown(a.drag.wrapChain.high, 0):
+    let e = a.geo.sharedEdge(a.geo.faces[a.drag.wrapChain[j][0]], tf)
+    if e[0]:
+      (k, edge) = (j, e)
+      break
+  let (pf, pm, pdir) = a.drag.wrapChain[k]
+  var (m, dir) = (pm, vec3(0, 0, 0))
+  if edge[0]:
+    (m, dir) = a.geo.wrapAcross(pm, a.geo.faces[pf], tf, edge[1], edge[2], pdir)
+  a.copyTextureTo(pf, fi, m, false, true, a.copyShift(pf, fi))
+  a.drag.wrapChain.add (fi, a.geo.uvMapOf(a.geo.faces[fi]), dir)
+  a.drag.face = fi
 
 proc paintTextureAlong(a: App, m: Vec2) =
   ## Alt+drag: every face the mouse passes over since the last frame gets the
   ## selected face's texture (sampled every few pixels so fast moves skip none).
-  ## Alt+Shift wraps: each face takes its alignment from the one painted before
-  ## it, folded about their shared edge, like TrenchBroom's drag.
+  ## Alt+Shift wraps and follows curves (wrapPaint).
   let d = a.drag
   let steps = max(1, int((m - d.lastMouse).length / 3))
   var changed = false
@@ -2539,11 +2880,20 @@ proc paintTextureAlong(a: App, m: Vec2) =
     let (fi, _) = a.faceUnder(d.view, p)
     if fi >= 0 and fi != a.drag.face and fi notin a.drag.painted and fi notin a.selFaces:
       a.drag.painted.incl fi
-      a.copyTextureTo(a.drag.face, fi, a.drag.maps[0], a.drag.vertical, a.drag.wrap)
-      if a.drag.wrap:
-        a.drag.face = fi
-        a.drag.maps[0] = a.geo.uvMapOf(a.geo.faces[fi])
       changed = true
+      if a.drag.wrap:
+        a.wrapPaint(fi)
+        continue
+      # Like a click (copyShift), but a face meeting one painted before takes
+      # the same move as that one, so a run of faces stays seamless.
+      var shift = a.copyShift(a.drag.face, fi)
+      if shift != vec3(0, 0, 0):
+        for (pf, ps) in a.drag.paintShifts:
+          if a.geo.facesTouch(a.geo.faces[pf], a.geo.faces[fi]):
+            shift = ps
+            break
+      a.copyTextureTo(a.drag.face, fi, a.drag.maps[0], a.drag.vertical, false, shift)
+      a.drag.paintShifts.add (fi, shift)
   a.drag.lastMouse = m
   if changed: a.geo.bump()
 
@@ -2674,9 +3024,9 @@ proc sameFrame(x, y: TexFrame): bool =
 
 proc sameLook(a: App, f: Face, fr: TexFrame, g: Face, gr: TexFrame): bool =
   ## The Face tab's properties but shade (baked light, different on nearly
-  ## every face): texture, mapping, flags, script id and tint.
+  ## every face): texture, mapping, flags, script id, tint, unlit and emissive.
   f.texture.toLowerAscii == g.texture.toLowerAscii and f.flags == g.flags and
-    f.scriptId == g.scriptId and f.untint == g.untint and sameFrame(fr, gr)
+    f.scriptId == g.scriptId and f.untint == g.untint and f.light == g.light and sameFrame(fr, gr)
 
 proc selectMatchingFaces*(a: App) =
   ## The selected faces' looks pick every selectable face that looks exactly
@@ -2858,6 +3208,13 @@ proc click(a: App, vi: int, m: Vec2) =
       if ok and a.canAddClipPoint(cp.pos):
         a.clipPoints.add cp
         return
+  of toolSpin:
+    # A plain click places the anchor; missing everything, it keeps the
+    # selected faces (Shift+click picks those).
+    if md.none:
+      let (ok, p) = a.spinAnchorAt(vi, m)
+      if ok: a.setSpinAnchor(p)
+      return
   of toolVertex, toolEdge, toolFace:
     if a.tool == toolVertex and md.only(s = true, al = true) and a.selHandles.len == 1:
       # Snap the selected corner onto the clicked one.
@@ -2915,7 +3272,7 @@ proc click(a: App, vi: int, m: Vec2) =
     # Alt / Alt+Ctrl / Alt+Shift click: copy the selected face's texture.
     if a.selFaces.len == 1 and not a.hasNodeSelection and not (md.c and md.s):
       let (fi, _) = a.faceUnder(vi, m)
-      if fi >= 0: a.transferTexture(@[fi], md.c, "Copy texture", wrap = md.s)
+      if fi >= 0: a.transferTexture(@[fi], md.c, "Copy texture", wrap = md.s, anchor = fi)
     return
   a.selectClick(vi, m, md)
 
@@ -2949,7 +3306,8 @@ proc doubleClick(a: App, vi: int, m: Vec2) =
         if a.undoStack.len > 0 and a.undoStack[^1].label == "Copy texture":
           let c = a.undoStack.pop
           a.restoreGeometry(c.geoBefore)
-        a.transferTexture(a.geo.pieceFaceIds(a.geo.faces[fi].piece), md.c, "Copy texture to piece", wrap = md.s)
+        a.transferTexture(a.geo.pieceFaceIds(a.geo.faces[fi].piece), md.c, "Copy texture to piece",
+                          wrap = md.s, anchor = fi)
     return
   if md.s:
     let (fi, _) = a.faceUnder(vi, m)
@@ -3003,16 +3361,16 @@ proc startDraw(a: App, vi: int, m: Vec2) =
   a.drag.extent = (a.snapV(start), a.snapV(start))
   a.drag.lastDelta = start  # current handle position (moves on Alt in 3D)
 
-proc faceSnapLines(a: App, fi: int, straight: bool): seq[(Vec3, Vec3)] =
-  ## The lines face fi's corners travel along when it is dragged along its
-  ## normal: straight along the normal when the corners are translated (slide,
-  ## stamp, non-brush pieces), else along the brush's edges leaving the face,
-  ## since a brush face moving on its plane slides its corners along those
+proc faceSnapLines(a: App, fi: int, straight: bool, dir: Vec3): seq[(Vec3, Vec3)] =
+  ## The lines face fi's corners travel along when it is dragged along dir:
+  ## straight along dir when the corners are translated (slide, stamp,
+  ## non-brush pieces), else along the brush's edges leaving the face, since a
+  ## brush face moving on its plane slides its corners along those
   ## (TrenchBroom's Grid::snapMoveDistanceForFace).
   let f = a.geo.faces[fi]
   let n = a.geo.normal(f)
   if straight or not a.geo.pieces[f.piece].brush:
-    for v in f.verts: result.add (a.geo.points[v], n)
+    for v in f.verts: result.add (a.geo.points[v], dir)
     return
   let onFace = a.pieceCornerKeys(fi)
   for g in a.geo.pieceFaceIds(f.piece):
@@ -3044,13 +3402,18 @@ proc snapToGridPlane(o, dir: Vec3, dist, g: float32): float32 =
       result = t
 
 proc snapExtrude(a: App, dist: float32): float32 =
-  ## Snaps a face drag's distance along its normal so a dragged corner lands on
+  ## Snaps a face drag's distance along its axis so a dragged corner lands on
   ## a grid plane, the snap nearest dist over every corner and its travel line.
-  let n = a.drag.axis
+  ## The face's plane moves dist·(axis·normal) along its normal, so a corner
+  ## sliding along e goes dist/de along it.
+  let w = a.drag.axis
+  var n = a.drag.faceNormal
+  var k = n.dot(w)
+  if abs(k) < 1e-4: (n, k) = (w, 1'f32)  # Cut drags: the axis is all there is.
   result = snapTo(dist, a.grid)
   var best = Inf.float32
   for (o, e) in a.drag.snapLines:
-    let de = e.dot(n)
+    let de = e.dot(n) / k
     if abs(de) < 1e-4: continue
     let s = snapToGridPlane(o, e, dist / de, a.grid) * de
     if abs(s - dist) < best:
@@ -3064,13 +3427,26 @@ proc beginExtrude(a: App, vi: int, m: Vec2, pick: ExtrudePick, kind: DragKind) =
   let n = a.geo.normal(f)
   # How the mouse picks the distance (TrenchBroom's ExtrudeDragDelegate and
   # StampDragDelegate pickers): from the point under the mouse, along the line
-  # through it on the face's normal, or across a plane through it measured
-  # along the normal. Sliding in 3D always takes the line (SlideDragDelegate3D).
+  # through it on the face's direction, or across a plane through it measured
+  # along that direction. Sliding in 3D always takes the line (SlideDragDelegate3D).
   a.drag.extrudeLine = pick.line or (kind == dkSlide and a.is3D(vi))
-  a.drag.planeNormal = if a.drag.extrudeLine: n else: pick.plane
+  # The direction: the face's normal with local axes on, else the world axis
+  # nearest it, so a sloped face goes straight up or down (Y wins a tie). When
+  # the mouse can't measure that axis (the view looks along it), the normal.
+  var w = n
+  if not a.gizmoLocal:
+    var best = 1
+    for i in [0, 2]:
+      if abs(n[i]) > abs(n[best]) + 1e-4: best = i
+    w = vec3(0, 0, 0)
+    w[best] = (if n[best] >= 0: 1'f32 else: -1'f32)
+    let across = if a.drag.extrudeLine: a.viewRay(vi, m).dir else: pick.plane
+    if abs(across.dot(w)) > 0.95: w = n
+  a.drag.planeNormal = if a.drag.extrudeLine: w else: pick.plane
   a.drag.face = fi
   a.drag.piece = f.piece
-  a.drag.axis = n
+  a.drag.axis = w
+  a.drag.faceNormal = n
   a.drag.selBefore = (a.selection, a.selPieces, a.selFaces)
   a.drag.objs.setLen 0
   a.drag.objBefore.setLen 0
@@ -3097,7 +3473,47 @@ proc beginExtrude(a: App, vi: int, m: Vec2, pick: ExtrudePick, kind: DragKind) =
   # ExtrudeToolController snappers).
   a.drag.snapLines.setLen 0
   for g in a.extrudeGroup(fi):
-    a.drag.snapLines.add a.faceSnapLines(g, kind in {dkSlide, dkStamp})
+    a.drag.snapLines.add a.faceSnapLines(g, kind in {dkSlide, dkStamp}, w)
+
+proc cutSnapEdges(a: App, p, axis: Vec3): seq[(float32, Vec3, Vec3)] =
+  ## Multisurface snapping: the selected faces' edges parallel to a cut leaving
+  ## p along axis, with how far along it each lies (not the cut's own edge).
+  var seen: HashSet[(string, string)]
+  for i in a.selFaces:
+    let f = a.geo.faces[i]
+    if f.objectId != -1 or f.verts.len < 3: continue
+    for k in 0 ..< f.verts.len:
+      let (u, v) = (a.geo.points[f.verts[k]], a.geo.points[f.verts[(k + 1) mod f.verts.len]])
+      let e = v - u
+      if e.length < 1e-3 or abs(e.normalize.dot(axis)) > 0.01: continue
+      let s = ((u + v) / 2 - p).dot(axis)
+      if abs(s) < 1e-3: continue
+      let key = if pkey(u) < pkey(v): (pkey(u), pkey(v)) else: (pkey(v), pkey(u))
+      if key in seen: continue
+      seen.incl key
+      result.add (s, u, v)
+
+const MultiSnapPixels = 10'f32  ## How near on screen a cut is drawn to a parallel edge.
+
+proc multiSnapCut(a: App, dist: float32): (bool, float32) =
+  ## The distance of the parallel edge nearest dist on screen within
+  ## MultiSnapPixels, noting the edges there for the overlay.
+  let d = a.drag
+  a.drag.cutSnapped.setLen 0
+  if not a.multiSnap or d.cutSnaps.len == 0: return
+  let (ok0, at) = a.toScreen(d.view, d.startWorld + d.axis * dist)
+  if not ok0: return
+  var best = MultiSnapPixels
+  for (s, _, _) in d.cutSnaps:
+    let (ok, sp) = a.toScreen(d.view, d.startWorld + d.axis * s)
+    if not ok: continue
+    let px = (sp - at).length
+    if px <= best:
+      best = px
+      result = (true, s)
+  if result[0]:
+    for (s, u, v) in d.cutSnaps:
+      if abs(s - result[1]) < 1e-3: a.drag.cutSnapped.add (u, v)
 
 proc beginCut(a: App, vi: int, m: Vec2, fi: int, p, q: Vec3) =
   let f = a.geo.faces[fi]
@@ -3124,6 +3540,7 @@ proc beginCut(a: App, vi: int, m: Vec2, fi: int, p, q: Vec3) =
   a.drag.cutEdges = edges
   a.drag.selBefore = (a.selection, a.selPieces, a.selFaces)
   a.drag.snapLines = @[(p, inward), (q, inward)]
+  a.drag.cutSnaps = a.cutSnapEdges(p, inward)
 
 proc startLeftDrag(a: App, vi: int, pressPos: Vec2) =
   let md = a.mods
@@ -3306,6 +3723,14 @@ proc startLeftDrag(a: App, vi: int, pressPos: Vec2) =
         a.drag.piece = -1
         if not is3D: a.drag.handleOffset = a.pointOnView(vi, pressPos, p) - p
         return
+  of toolSpin:
+    if md.none:
+      # The anchor follows the mouse (onto corners, faces, the grid) until release.
+      a.drag = Drag(kind: dkSpinAnchor, view: vi, startMouse: pressPos, startWorld: a.spinAnchor,
+                    startTime: epochTime(), face: -1, piece: -1, anchorWasSet: a.spinAnchorSet)
+      let (ok, p) = a.spinAnchorAt(vi, pressPos)
+      if ok: a.setSpinAnchor(p)
+      return
   of toolVertex, toolEdge, toolFace:
     let h = a.handleAt(vi, pressPos)
     if h.len > 0:
@@ -3432,8 +3857,8 @@ proc updateDraw(a: App, m: Vec2) =
   a.drag.extent = (lo, hi)
   a.drag.axis = cur - s0
 
-proc extrudeDistance(a: App, m: Vec2): (bool, float32) =
-  ## How far the drag has moved the face along its normal, snapped; false when
+proc rawExtrudeDistance(a: App, m: Vec2): (bool, float32) =
+  ## How far the drag has moved the face along its normal, unsnapped; false when
   ## the mouse ray picks nothing (parallel to the line or plane, or the plane
   ## behind the camera), so the face stays where it was (TrenchBroom).
   let d = a.drag
@@ -3453,8 +3878,12 @@ proc extrudeDistance(a: App, m: Vec2): (bool, float32) =
     let t = (d.startWorld - r.origin).dot(d.planeNormal) / dn
     if t < -1e-6 and a.is3D(d.view): return (false, 0'f32)
     dist = (r.origin + r.dir * t - d.startWorld).dot(n)
-  if a.snap: dist = a.snapExtrude(dist)
   (true, dist)
+
+proc extrudeDistance(a: App, m: Vec2): (bool, float32) =
+  ## rawExtrudeDistance, snapped to the grid.
+  result = a.rawExtrudeDistance(m)
+  if result[0] and a.snap: result[1] = a.snapExtrude(result[1])
 
 proc movePieceCorners(a: App, pc: int32, corners: seq[Vec3], d: Vec3) =
   ## Moves every point of piece pc at one of the corner positions by d.
@@ -3467,8 +3896,9 @@ proc movePieceCorners(a: App, pc: int32, corners: seq[Vec3], d: Vec3) =
   for v in a.pointsAtKeys(faces, keys): a.geo.points[v] += d
 
 proc extrudePiece(a: App, kind: DragKind, e: DragPiece, dist: float32, move: Vec3): bool =
-  ## Applies an extrude, slide, split or stamp drag to one piece. False, after
-  ## possibly changing some geometry, when a brush would enclose no volume.
+  ## Applies an extrude, slide, split or stamp drag to one piece: its faces'
+  ## corners go by move, a brush's face plane by dist along its normal. False,
+  ## after possibly changing some geometry, when a brush would enclose no volume.
   result = true
   let pc = e.piece
   let brush = e.planes.len > 0 and e.planeIndex >= 0
@@ -3565,8 +3995,11 @@ proc updateExtrude(a: App, m: Vec2, last = false) =
   a.drag.lastDelta = vec3(0, 0, 0)
   if d.kind in {dkSplit, dkStamp}: a.restoreSelection(d.selBefore)
   if abs(dist) < 1e-4: return
+  # How far the face's plane moves along its normal: the axis may be a world
+  # axis at a slant to it.
+  let planeDist = dist * d.axis.dot(d.faceNormal)
   for e in d.extrudes:
-    if not a.extrudePiece(d.kind, e, dist, move):
+    if not a.extrudePiece(d.kind, e, planeDist, move):
       # One piece can't take it (it would lose its volume): none moves.
       a.restoreGeometry(d.geoBefore)
       return
@@ -3594,7 +4027,13 @@ proc updateCut(a: App, m: Vec2, last = false) =
   ## extrude's face; it goes through every selected face it crosses. Dragged
   ## the other way, out past the edge, it extends the face across its plane.
   let d = a.drag
-  let (ok, picked) = a.extrudeDistance(m)
+  var (ok, picked) = a.rawExtrudeDistance(m)
+  if ok:
+    # Multisurface snapping first: an edge of another selected face near the
+    # mouse wins over the grid.
+    let (edge, s) = a.multiSnapCut(picked)
+    if edge: picked = s
+    elif a.snap: picked = a.snapExtrude(picked)
   if not ok and not last: return
   let dist = if ok: picked else: d.builtMove.dot(d.axis)
   if not a.rebuildDue(d.axis * dist, last): return
@@ -3771,6 +4210,9 @@ proc updateDrag(a: App, m: Vec2) =
       for pv, p in a.drag.startPoints: a.geo.points[pv] = rotateAxis(p, pivot, axis, deg)
       a.releaseTextures(a.drag.texHold, restore = true)
       a.geo.bump()
+  of dkSpinAnchor:
+    let (ok, p) = a.spinAnchorAt(a.drag.view, m)
+    if ok: a.setSpinAnchor(p)
   of dkRotateCenter:
     var d = a.dragDelta(m, md.s)
     if a.snap: d = a.snapV(d)
@@ -3942,7 +4384,7 @@ proc endDrag(a: App, m: Vec2) =
   of dkDraw:
     let (lo, hi) = d.extent
     a.drag = Drag(kind: dkNone, face: -1, piece: -1)
-    a.createShape(lo, hi, d.axis)
+    discard a.createShape(lo, hi, d.axis, a.newFaceAttr)
   of dkBox:
     let v = a.views[d.view]
     let b = v.viewBody
@@ -4213,6 +4655,9 @@ proc handleViews*(a: App, dt: float32) =
     of toolVertex, toolEdge, toolFace: a.hoverHandle = a.handleAt(vi, m)
     of toolRotate: a.hoverHandle = a.rotateHandleAt(vi, m)
     of toolScale: a.hoverHandle = a.objScaleAt(vi, m)
+    of toolSpin:
+      let (ok, p) = a.spinAnchorAt(vi, m)
+      a.spinHover = (ok, p, vi)
     of toolSelect:
       let bh = a.boxHandleAt(vi, m)
       a.hoverHandle = if bh >= 0: "box" & $bh else: a.gizmoAt(vi, m)
@@ -4383,6 +4828,10 @@ proc setTool*(a: App, t: Tool) =
   a.selHandles.clear()
   a.hoverHandle = ""
   if next == toolRotate: a.resetRotateCenter()
+  if next == toolSpin:
+    a.spinAnchorSet = false
+    a.spinAnchorText = ""
+  a.spinHover.ok = false
   a.resetClip()
   if next != toolBrush: a.assemblePoints.setLen 0
 
@@ -4438,6 +4887,11 @@ proc cancel*(a: App) =
     else: a.setTool(toolSelect)
   of toolVertex, toolEdge, toolFace:
     if a.selHandles.len > 0: a.selHandles.clear()
+    else: a.setTool(toolSelect)
+  of toolSpin:
+    if a.spinAnchorSet:
+      a.spinAnchorSet = false
+      a.spinAnchorText = ""
     else: a.setTool(toolSelect)
   of toolRotate, toolScale: a.setTool(toolSelect)
   of toolSelect:
@@ -4609,6 +5063,7 @@ proc handleKeys*(a: App, menuAction: proc(label: string): bool) =
   elif pressed(KeyEnter) or pressed(NumpadEnter):
     if a.tool == toolClip: a.applyClip()
     elif a.tool == toolBrush: a.createAssembled()
+    elif a.tool == toolSpin: a.applySpin()
   elif pressed(KeyDelete) or pressed(KeyBackspace):
     if a.tool == toolClip and a.clipPoints.len > 0: a.clipPoints.setLen(a.clipPoints.len - 1)
     elif a.tool == toolClip and a.clipFace.len > 0: a.clipFace.setLen 0
@@ -4633,7 +5088,10 @@ proc handleKeys*(a: App, menuAction: proc(label: string): bool) =
     for (k, dir) in [(KeyLeft, -ax.right), (KeyRight, ax.right), (KeyUp, ax.up), (KeyDown, -ax.up),
                      (KeyPageUp, ax.toViewer), (KeyPageDown, -ax.toViewer)]:
       if not pressed(k): continue
-      if faceMode and not al:
+      if a.tool == toolSpin and a.spinAnchorSet and not c and not al:
+        # The anchor, a grid step (faces stay selected, so not their textures).
+        a.setSpinAnchor(a.spinAnchor + dir * a.grid)
+      elif faceMode and not al:
         case k
         of KeyLeft: a.moveTextures(vec2(-step, 0), 0)
         of KeyRight: a.moveTextures(vec2(step, 0), 0)

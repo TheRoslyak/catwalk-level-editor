@@ -13,17 +13,18 @@ Catwalk's aim is to make Oni levels as easy to build as Quake maps.
 
 ## Features
 
-- **Start from scratch or from the game's own levels**: an empty level, or an editable copy of any of Oni's.
+- **Start from scratch or from the game's own levels**: an empty level, or an editable copy of any of Oni's or of a map AE installed.
 - **Play with one key** (F5): Catwalk builds the level and starts Oni in it, from the beginning or from a save point.
-- **TrenchBroom's tools**: brushes, vertex, edge, face, clip, rotate and scale, CSG, groups and linked groups. Faces can be cut, extended, joined and separated.
+- **A picture of your map** from the 3D view's camera button, shown on Arklite's Join page.
+- **TrenchBroom's tools**: brushes, vertex, edge, face, clip, rotate and scale, CSG, groups and linked groups. Faces can be cut, extended, joined, separated and spun into bends.
 - **Groups that spin** in the game, particles included.
 - **An Entity Browser** of ready-made characters, weapons, power-ups, furniture, doors, consoles, turrets and particles, with previews of their models. Drag one into the level.
 - **Your own models as furniture**: OBJ, glTF and Collada files (Blender's included), kept in the Entity Browser.
 - **Every object's fields** in Properties: characters, flags, triggers, consoles, sounds and the rest, with lists of the values the game knows.
 - **Character and particle classes** edited for this level only, with a live particle preview in the views.
-- **Textures**: the game's own by collection, and your own pictures up to 1024×1024.
+- **Textures**: the game's own by collection (menu backgrounds too), and your own pictures up to 1024×1024.
 - **Skies**: the game's, or your own from six pictures or from one panorama through the Skybox Converter, with brightness, blend and tint.
-- **Baked lighting** from point, spot and directional lights, with soft shadows, lights that pulse, flicker or break down (and can make a sound when they do), and face tints.
+- **Baked lighting** from point, spot and directional lights, with soft shadows, light that bounces off the walls, lights that pulse, flicker or break down (and can make a sound when they do), face tints, and faces that glow and light their surroundings.
 - **Music and sounds**: the game's music, any single recording, your own sounds and your own ambient sounds.
 - **A script editor** for Oni's BSL that knows the game's commands and the level's objects.
 - **Claude Code can drive it** through an optional MCP server.

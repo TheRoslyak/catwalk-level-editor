@@ -91,10 +91,45 @@ Windows' DLLs); the workflow's start check is the one run on Windows.
   changes may need room edits that Catwalk can't do yet. Empty levels get one room per
   floor face. Nothing links the rooms yet, so AI may not path from one floor to another.
 - Empty levels have no save point to start from.
+- File > Import map from AE lists the numbered levels in GameDataFolder that no original
+  level has and that hold a level (an ONLV), named from level 0's ONLD, as Arklite's
+  Custom Game does. A built copy takes the map's textures from its level file at play
+  time (level.ini `[textures]`), so players need that AE map installed too. A sky of the
+  map's own (not one of level 0's) is kept in `<project>/levelsky/<sky>/` for the views
+  and for graded copies.
+- Some game textures don't repeat in the game (TXMP flags DisableUWrap/VWrap: the UI
+  backgrounds collection's menu tiles, for one). Build moves each such face's UVs by whole
+  repeats into 0..1, which looks the same; a face that still reaches past one picture shows
+  stretched edge pixels in the game but repeats in Catwalk's views, and is listed under Issues.
 - Spinning groups have no collision in the game, and only work in levels made in Catwalk.
 - Objects without a model are drawn as boxes, and only their Y rotation is drawn.
 - Not from TrenchBroom (yet): the shear and sweep tools, and shapes other than cuboid,
-  cylinder, cone and stairs.
+  cylinder, cone and stairs. The cone and stairs keep Catwalk's own options (no axis or
+  circle shape yet).
+- Stairs (geomops.stairsShape) are built as Bungie's are: Oni characters can't climb a
+  step, since any vertical face they collide with stops them however low it is. They walk
+  on an invisible ramp (flagged Stairs) from the bottom of the first riser up to the top
+  height 4 units before the end, then an invisible flat cap; the steps' treads, risers
+  and backs don't collide with characters. The early top keeps a wall under the top edge
+  (a landing's front) from catching the feet. Ramps steeper than 60° are no floor to
+  characters, so such stairs get solid steps instead. The Stairs flag itself does nothing
+  in the game; OniSplit uses it at build. Tested in the game with tmp/stairs2.
+- The cylinder is TrenchBroom's BrushBuilder, worked out in its Z-up frame (TB x, y, z =
+  Oni x, -z, y) with vm's rounding order, so ties pick the same corners. Faces come
+  straight from the corners in float64; TB's own hull aborts or drops corners on a few
+  very flat cylinders where Catwalk's are exact.
+- Triangle fan ends stay a brush with several faces on one plane: tools that rebuild a
+  brush from its planes (extrude, CSG, vertex edits) merge each end back into one face.
+- Spin extrude (src/spinextrude.nim, not a TrenchBroom tool; Blender's Spin made of
+  brushes) builds each segment from the face turned to its two ends, in float64, never
+  from planes (solidFromPlanes merges corners closer than 0.1, which dense segments near
+  the axis are). Corners within 0.01 of the axis stay put (wedges); a side swept from a
+  skew edge is twisted and becomes two triangles, split on the diagonal that keeps the
+  brush convex; every segment is checked convex before anything is made. A face turns
+  the way it faces and is refused when part of it would turn backward. Side textures run
+  on around the bend: a corner's UV is the neighbour face's at its start, plus that
+  face's UV gradient along the way the corner set off times the arc it travelled, so
+  segments and the source piece meet without seams.
 - Trigger volume boxes are drawn from Position to Position + Size, turned with the
   object; the game's exact reading of Size isn't confirmed.
 - Build writes every coordinate within 0.001 of the 1/8 grid on it (geometry.nim
