@@ -64,11 +64,11 @@ proc readSystem(): string =
     except IOError, OSError: discard
     result.add "Session: " & getEnv("XDG_SESSION_TYPE", "?") & ", " & getEnv("XDG_CURRENT_DESKTOP", "?") & "\n"
 
-proc logLine*(text: string, error = false) =
+proc logLine*(text: string, error = false, warning = false) =
   ## Adds a line to the session log.
   if not sessionOpen: return
   try:
-    session.writeLine now().format("HH:mm:ss"), (if error: " ERROR " else: " "), scrub(text)
+    session.writeLine now().format("HH:mm:ss"), (if error: " ERROR " elif warning: " WARNING " else: " "), scrub(text)
     session.flushFile()
   except IOError, OSError, ValueError: discard
 

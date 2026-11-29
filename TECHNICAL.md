@@ -150,7 +150,20 @@ are no furniture classes; the class is the file's name).
   sRGB), glTF 2.0 (.gltf with its .bin or data URIs, .glb; node transforms, sparse
   accessors, triangle strips and fans, `baseColorTexture`/`Factor`,
   `KHR_texture_transform`, `KHR_materials_pbrSpecularGlossiness`, `COLOR_0`), Collada
-  through collada.nim (`<up_axis>`, `<unit>`, diffuse colors).
+  through collada.nim (`<up_axis>`, `<unit>`, diffuse colors), binary FBX 7100+ (fbx.nim
+  parses, modelimport.readFbx converts; written with Blender's io_scene_fbx as the
+  reference, not copied from it): 32- and 64-bit (7500+) element headers, zlib arrays,
+  `GlobalSettings` axes (Coord/Up/Front + signs; a left-handed set counts as Blender's
+  Z up) and `UnitScaleFactor` (cm per unit), property templates, each Model's transform
+  as the FBX SDK builds it (T Roff Rp Rpre R Rpost⁻¹ Rp⁻¹ Soff Sp S Sp⁻¹, parents, then
+  the geometric transform, which isn't inherited; pre/post rotation and RotationOrder
+  only with RotationActive), the first UV, normal and color layers (ByPolygonVertex,
+  ByVertice, ByPolygon, AllSame; Direct or IndexToDirect), per-polygon materials in the
+  Model's connection order, `DiffuseColor` (linear) and its texture (`RelativeFilename`,
+  `FileName`, a Video's embedded `Content`, else found by name under the model's folder
+  and its parent). A linked texture stands for the color (Blender writes 0.8 there).
+  ASCII FBX is refused, as Blender does. Checked against glTF exports of the same Blender
+  scenes (bounds, signed volume, points, materials; mirrored parent, Z up, cm, 7500).
 - Units and axes: meters x 10 (OniSplit's own .dae files say `meter="0.1"`); Y up (Collada
   Z_UP and X_UP are turned); front faces counter-clockwise, as in all three formats. The
   object's origin is the model's bottom center.
@@ -179,6 +192,75 @@ are no furniture classes; the class is the file's name).
   file replaces it, another one takes `name_2`, ... (31 characters at most). Placing copies
   each texture into the project as a custom texture, or renames it `_2`, ... when the
   project has a different picture by that name, and points the faces at the new name.
+- Credits (src/credits.nim): the import window's Credits text is kept per furniture class
+  in project.json `credits` ({text, file}; blank lines dropped, they end an entry).
+  appstate.syncCredits runs each frame on a new objEpoch (every edit, undo, redo, load)
+  and makes `<project>/Third-party licenses.txt` list the credited classes that have FURN
+  objects: blocks are split by blank lines, a block starting `Model: <class>` is Catwalk's
+  (added or removed, never rewritten), any other is the user's and stays; the file is
+  deleted when empty. Additions and removals go to the Console. A credited import takes
+  `<class>_2`, ... when the class is already used by a differently credited model
+  (creditedClass), so two `scene.gltf` downloads don't share one entry. entry.json keeps
+  the credit; placing from the Entity Browser adds it to the project when the class has
+  none. Build copies the file into the CustomLevels folder (or removes a stale one).
+
+## High-to-Low Poly Converter
+
+Run > Add-Ons > High-to-Low Poly Converter (src/lowpoly.nim) writes a model with fewer
+faces as OBJ + MTL (meters, Y up, points/UVs/normals written once each so the mesh stays
+joined; textures copied next to it, an existing different file of that name kept). The
+job runs `catwalk --lowpoly KEEP RESULT.json WORK SRC DST [SRC DST ...]` so the editor
+keeps drawing; the result file carries each model's counts or error (the process fails
+only when every model does). Several sources go into one folder as `<name>_low.obj`
+(`_low_2` for a repeated name). Import (optional) then goes through
+importModels with the dialog's credit.
+
+Round shapes: findGrids splits the mesh into connected parts and tries each on the axes of
+its points' spread and its face normals' spread (the center moved to where the normals'
+lines meet, for arcs). A part is a grid when at least 75% of its points sit in rings
+(same height and radius) with exactly one point per column (same angle), 6+ columns.
+Grid points never move alone: a column goes onto its neighbor column, or a ring onto a
+ring it shares edges with, each at its points' mean quadric cost; when none can go any
+more and the target isn't reached, the grids are released to single collapses.
+Flat-shaded corners in a grid part (same UV/color/material, under 60 degrees apart in the
+rings, any on the axis) are merged first and get their face's flat normal on output.
+
+## Model Splitter
+
+Run > Add-Ons > Model Splitter (src/splitmodel.nim) writes each piece of a model as its
+own OBJ + MTL (lowpoly.writeObj) in one folder, as `catwalk --split objects|loose
+bottom|center RESULT.json WORK SRC DIR [SRC DIR ...]`; several sources each get a
+`<name> pieces` folder (`<name> pieces 2` for a repeated name) in the output folder. The readers tag each polygon with its object
+(ModelPoly.piece into Model.pieces): OBJ `o` (or `g` when there is no `o`), glTF nodes
+with a mesh, Collada nodes with geometry (DaeVertex.node), FBX Models. Loose parts:
+union-find over each object's polygons on shared corner points (exact floats, as the
+readers compute them from one vertex). Each piece moves by its bounds' middle in X and Z
+and its lowest point (or middle) in Y; turns and scales stay baked in.
+
+Names: the object's, else the file's; made safe for Windows (reserved characters, CON and
+the rest, no trailing dots or blanks), unique in any case and as furniture classes
+(className keeps 31 characters, so a clash cuts the name to make room for `_2`). It never
+replaces a file it didn't write: a name is free when its .obj and .mtl don't exist, or
+the .obj's first line has "by Catwalk's Model Splitter" (and the .mtl is writeObj's for
+it), and it isn't the source. Textures are copied once per source picture, blanks as `_`
+(MTL readers split there), under a free name unless the same bytes are there already.
+Import passes all the pieces (of every model) to one importModels call, so they stand side
+by side. The three windows' file fields hold one path, or several each in quotes
+(panels.fileListText / parseFileList).
+
+- Quadric error half-edge collapse (Garland & Heckbert 1997): a point moves onto a
+  neighbor, so every kept corner keeps its own UV, normal and color. Corners are wedges
+  (point + UV + normal + color + material); a collapse must map each wedge of the point
+  that goes onto exactly one wedge of the target along their shared faces, which lets
+  seams, hard edges and material borders shorten only along themselves.
+- Refused: a point on an open border moving off it, non-manifold edges, the link
+  condition failing, a remaining face turning more than ~78° or flipping in UV space.
+  Face quadrics are area weighted; border and seam edges add perpendicular planes
+  (weight 10 x length²).
+- Afterwards, triangle pairs sharing an edge with the same wedges become quads when
+  modelimport.flatConvex (the import's test, in Oni units) accepts them.
+- 62,976-triangle Suzanne (Smart UV Project): 3% in ~0.7 s, texture layout intact in a
+  Blender render; heavily seamed models stop above the target (the Console says so).
 
 ## Logs and crash reports
 

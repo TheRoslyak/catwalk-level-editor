@@ -25,7 +25,7 @@ import std/[os, osproc, json, strutils, strtabs, algorithm, sets, times, tables,
 import vmath
 import jobs, geometry, geomops, objtemplates, levelobjects, pictures, skyconvert, skyfit, skygrade, tga
 export skygrade
-import fieldtypes, ambients, textmatch
+import fieldtypes, ambients, textmatch, credits
 export RecordingPrefix, splitRecording
 from mcp import DefaultMcpPort
 when defined(windows): import std/winlean
@@ -101,6 +101,8 @@ type
                                       ## ("path:<path>"), enabled or not.
     textureOrigins*: Table[string, string]  ## Imported textures: the picture each was made from
                                             ## (Refresh and live editing read it again).
+    credits*: OrderedTable[string, Credit]  ## Imported models' credits by furniture class
+                                            ## (credits.nim: Third-party licenses.txt lists those in the level).
     preview*: bool            ## A throwaway copy of a game level, opened to look at (not saved
                               ## in project.json): Save asks for a project folder, Build is off.
 
@@ -701,6 +703,10 @@ proc save*(p: Project) =
     "customTextures": p.customTextures,
     "adoptedTextures": p.adoptedTextures, "textureCollections": p.textureCollections, "textureSources": p.textureSources,
     "textureOrigins": p.textureOrigins,
+    "credits": (block:
+      var j = newJObject()
+      for cls, c in p.credits: j[cls] = %*{"text": c.text, "file": c.file}
+      j),
     "fog": (if p.fog.custom: %*{"color": p.fog.color.mapIt(round(it.float, 4)), "start": round(p.fog.start.float, 4),
                                 "end": round(p.fog.finish.float, 4)} else: newJNull())}))
 
@@ -741,6 +747,11 @@ proc openProject*(dir: string): Project =
   let origins = j{"textureOrigins"}
   if origins != nil and origins.kind == JObject:
     for k, v in origins: result.textureOrigins[k] = v.getStr
+  let cr = j{"credits"}
+  if cr != nil and cr.kind == JObject:
+    for k, v in cr:
+      let text = cleanCredit(v{"text"}.getStr)
+      if text.len > 0: result.credits[k] = Credit(text: text, file: v{"file"}.getStr)
   let fog = j{"fog"}
   if fog != nil and fog.kind == JObject:
     result.fog = DefaultFog
@@ -2633,6 +2644,9 @@ proc buildJob*(c: Config, p: Project, then: seq[Step] = @[]): Job =
       # Animated vertex lights, for Arklite (written while building the environment).
       if fileExists(p.vertexLightPath): copyFile(p.vertexLightPath, outDir / "vertexlight.bin")
       elif fileExists(outDir / "vertexlight.bin"): removeFile(outDir / "vertexlight.bin")
+      # Credits of the imported models in it (credits.nim), shipped with the level.
+      if fileExists(p.dir / LicensesFile): copyFile(p.dir / LicensesFile, outDir / LicensesFile)
+      elif fileExists(outDir / LicensesFile): removeFile(outDir / LicensesFile)
       # Particles in spinning groups, also for Arklite.
       let spinning = writeSpinParticles(
         p.projectSpins(if p.hasGeometry: loadGeometry(p.geometryPath) else: Geometry()),

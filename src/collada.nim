@@ -12,6 +12,7 @@ type
     nrm*: Vec3              ## Unit normal (OniSplit writes the M3GM vertex normals); zero if none.
     uv*: Vec2
     color*: array[4, uint8]
+    node*: int32            ## Into DaeScene.nodes: the node whose geometry it is.
 
   DaeBatch* = object
     image*: string          ## Absolute image path, or "" for untextured.
@@ -21,6 +22,7 @@ type
   DaeScene* = object
     batches*: seq[DaeBatch]
     boundsMin*, boundsMax*: Vec3
+    nodes*: seq[string]     ## Names of the nodes with geometry, in the file's order.
 
   Source = object
     data: seq[float32]
@@ -270,7 +272,7 @@ proc readDae*(path: string, firstFrame = false): DaeScene =
   result.boundsMin = vec3(Inf.float32)
   result.boundsMax = vec3(-Inf.float32)
 
-  proc emit(scene: var DaeScene, geo: Geometry, binds: Table[string, string], m: Mat) =
+  proc emit(scene: var DaeScene, geo: Geometry, binds: Table[string, string], m: Mat, node: int32) =
     for prim in geo.prims:
       let matId = binds.getOrDefault(prim.material, prim.material)
       let image = materialImage.getOrDefault(matId)
@@ -299,7 +301,7 @@ proc readDae*(path: string, firstFrame = false): DaeScene =
       if posOff < 0 or stride == 0: continue
 
       template corner(k: int): DaeVertex =
-        var v: DaeVertex
+        var v = DaeVertex(node: node)
         let base = (k) * stride
         let pi = prim.p[base + posOff] * posSrc.stride
         v.pos = m.apply(vec3(posSrc.data[pi], posSrc.data[pi + 1], posSrc.data[pi + 2]))
@@ -334,13 +336,18 @@ proc readDae*(path: string, firstFrame = false): DaeScene =
 
   proc walk(scene: var DaeScene, n: XmlNode, parent: Mat) =
     let m = parent * nodeMatrix(n)
+    var node = -1'i32
     for ig in n.elems("instance_geometry"):
       var binds: Table[string, string]
       var mats: seq[XmlNode]
       ig.findAll("instance_material", mats)
       for im in mats: binds[im.attr("symbol")] = im.attr("target").stripHash
       let id = ig.attr("url").stripHash
-      if id in geometries: scene.emit(geometries[id], binds, m)
+      if id in geometries:
+        if node < 0:
+          node = scene.nodes.len.int32
+          scene.nodes.add(if n.attr("name").len > 0: n.attr("name") else: n.attr("id"))
+        scene.emit(geometries[id], binds, m, node)
     for c in n.elems("node"): scene.walk(c, m)
 
   for lib in root.elems("library_visual_scenes"):

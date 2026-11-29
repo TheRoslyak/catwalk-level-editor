@@ -530,7 +530,8 @@ proc callTool(a: App, name: string, j: JsonNode): JsonNode =
       if not fileExists(f): fail "No such file: " & f
       paths.add f.absolutePath
     if paths.len == 0: fail "paths is required"
-    a.importModels(paths, if j.hasKey("pos"): j.vecArg("pos") else: vec3(0, 0, 0), j.hasKey("pos"))
+    a.importModels(paths, if j.hasKey("pos"): j.vecArg("pos") else: vec3(0, 0, 0), j.hasKey("pos"),
+                   credit = j{"credit"}.getStr)
     a.status
   of "set_object": a.setObject(j)
   of "list_pieces": a.listPieces(j)

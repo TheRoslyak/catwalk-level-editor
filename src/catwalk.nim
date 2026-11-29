@@ -9,6 +9,8 @@ import theme, ui, icons, dialogs, menutree, xwin, colorpick
 import project, camera, render, appstate, viewtools, panels, objtemplates, music, pie, mcp, mcptools,
        screenshot, crashlog, setupwin, frameprof
 from library import renderPreviewsCli
+from lowpoly import lowPolyCli
+from splitmodel import splitCli
 from fieldchoices import SoundGroup
 
 template staticBytes(path: string): untyped =
@@ -66,6 +68,7 @@ proc frame(a: App) =
         case purpose
         of "textures", "texfile", "texfolder", "sky", "sounds", "models", "skysource":
           a.cfg.noteImportDir(purpose, dir.parentDir)
+        of "modelfile", "lowpolysrc", "lowpolyout", "lowpolyoutdir", "splitsrc", "splitout": a.cfg.noteImportDir("models", dir.parentDir)
         of "fieldsound": a.cfg.noteImportDir("sounds", dir.parentDir)
         else: discard
         case purpose
@@ -79,6 +82,30 @@ proc frame(a: App) =
           a.soundImportPick = nil
         of "sky": a.importSky(dir)
         of "skysource": a.skyConvertFile = dir
+        of "modelfile":
+          a.modelImportFile = fileListText(res)
+          a.modelImportError = ""
+        of "lowpolysrc":
+          a.lowPolyFile = fileListText(res)
+          a.lowPolyError = ""
+        of "lowpolyout":
+          a.lowPolyOut = if dir.splitFile.ext.len == 0: dir & ".obj" else: dir
+          a.lowPolyOutTyped = true
+          a.lowPolyOutMany = false
+          a.lowPolyError = ""
+        of "lowpolyoutdir":
+          a.lowPolyOut = dir
+          a.lowPolyOutTyped = true
+          a.lowPolyOutMany = true
+          a.lowPolyError = ""
+        of "splitsrc":
+          a.splitFile = fileListText(res)
+          a.splitError = ""
+        of "splitout":
+          a.splitOut = dir
+          a.splitOutTyped = true
+          a.splitOutMany = parseFileList(a.splitFile).len > 1
+          a.splitError = ""
         of "setupae", "setupgame": a.setupPicked(purpose, dir)
         of "screenshot":
           # Read from this frame, once it's drawn.
@@ -90,6 +117,12 @@ proc frame(a: App) =
           a.pendingSave = (purpose, dir)
           if a.busy: a.say("Saving after " & a.job.title & " finishes")
         else: a.whenSaved(proc() = a.openProjectDir(dir))
+  # Models to import (the High-to-Low Poly Converter's and Model Splitter's Import), once their job is done.
+  if a.pendingModelImports.len > 0 and not a.busy and a.proj != nil:
+    let (files, credit) = a.pendingModelImports[0]
+    a.pendingModelImports.delete(0)
+    a.importModels(files, credit = credit)
+  a.syncCredits()
   if a.pendingSave[0].len > 0 and not a.busy:
     let (purpose, dir) = a.pendingSave
     a.pendingSave = ("", "")
@@ -127,6 +160,9 @@ proc frame(a: App) =
   a.drawSavePrompt()
   a.drawNamePrompt()
   a.drawSkyConvert()
+  a.drawModelImport()
+  a.drawLowPoly()
+  a.drawSplitModel()
   a.drawSkyImport()
   a.drawAeMapImport()
   a.drawAmbientEditor()
@@ -271,6 +307,10 @@ proc main() =
   if "--mcp" in args:
     runBridge(loadConfig().mcpPort, AppVersion)
     return
+  if args.len > 0 and args[0] == "--lowpoly":   # The High-to-Low Poly Converter's work (lowpoly.nim).
+    quit lowPolyCli(args[1 .. ^1])
+  if args.len > 0 and args[0] == "--split":    # The Model Splitter's work (splitmodel.nim).
+    quit splitCli(args[1 .. ^1])
   if args.len > 0 and args[0] == "--render-previews":   # The library build's helpers.
     renderPreviewsCli(args[1 .. ^1])
     return

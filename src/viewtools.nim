@@ -1134,13 +1134,36 @@ proc assembleShape*(a: App): AssembleShape =
 
 proc polygonUnder(a: App, vi: int, m: Vec2, s: AssembleShape): (bool, Vec3) =
   ## Where the mouse ray meets the brush tool's polygon, in 3D (TrenchBroom
-  ## starts its Shift+drag only there).
-  if not s.polygon or not a.is3D(vi): return
+  ## starts its Shift+drag only there). In a 2D view: the mouse on its outline
+  ## on screen (within 6 px: seen edge-on it is a line) or inside it, and the
+  ## point under the mouse at its depth; never when it faces the view, which
+  ## can't show it moving along its normal.
+  if not s.polygon: return
   let r = a.viewRay(vi, m)
   let o = s.polys[0]
-  for k in 1 ..< o.len - 1:
-    let t = r.rayTriangle(o[0], o[k], o[k + 1])
-    if t >= 0: return (true, r.origin + r.dir * t)
+  if a.is3D(vi):
+    for k in 1 ..< o.len - 1:
+      let t = r.rayTriangle(o[0], o[k], o[k + 1])
+      if t >= 0: return (true, r.origin + r.dir * t)
+    return
+  let tv = a.views[vi].cam.kind.axes.toViewer
+  if abs(s.normal.dot(tv)) > 0.999: return
+  var q: seq[Vec2]
+  var c = vec3(0, 0, 0)
+  for p in o:
+    let (ok, sp) = a.toScreen(vi, p)
+    if not ok: return
+    q.add sp
+    c += p
+  c = c / o.len.float32
+  var hit = false
+  var inside = false
+  for k in 0 ..< q.len:
+    let (p0, p1) = (q[k], q[(k + 1) mod q.len])
+    if segDist(m, p0, p1) <= 6: hit = true
+    if (p0.y > m.y) != (p1.y > m.y) and m.x < p0.x + (m.y - p0.y) / (p1.y - p0.y) * (p1.x - p0.x):
+      inside = not inside
+  if hit or inside: result = (true, r.origin - tv * (r.origin - c).dot(tv))
 
 # --- overlays ----------------------------------------------------------------------------------
 
@@ -2196,6 +2219,20 @@ proc snapOnFace(a: App, p: Vec3, fi: int): Vec3 =
     if j != k: s -= pl.n[j] * result[j]
   result[k] = s / pl.n[k]
 
+proc snapOnView(a: App, vi: int, m: Vec2, depthFrom: Vec3): Vec3 =
+  ## Where the mouse points in 2D view vi at depthFrom's depth, snapped to the
+  ## grid across the view only: the depth is kept as it is.
+  result = a.pointOnView(vi, m, depthFrom)
+  if not a.snap: return
+  let n = a.views[vi].cam.kind.axes.toViewer
+  let s = a.snapV(result)
+  result = s - n * (s - result).dot(n)
+
+proc assembleDepth(a: App): Vec3 =
+  ## The depth the brush tool's points go at in 2D views: the last placed
+  ## point's, else the bottom of the latest selection, as 2D drawing does.
+  if a.assemblePoints.len > 0: a.assemblePoints[^1] else: a.referenceBounds[0]
+
 # --- spin extrude -----------------------------------------------------------------------------
 
 const SpinSnapPx = 12'f32  ## How near on screen a corner pulls the spin anchor onto it.
@@ -3250,6 +3287,11 @@ proc click(a: App, vi: int, m: Vec2) =
       if fi >= 0:
         a.assemblePoints.add a.snapOnFace(p, fi)
         return
+    elif md.none and a.geo != nil and a.geometryEditable:
+      # 2D views (TrenchBroom places points in 3D only): on the grid, at the
+      # depth of the last point.
+      a.assemblePoints.add a.snapOnView(vi, m, a.assembleDepth)
+      return
   of toolSelect:
     # Volume face handles: select one (Ctrl toggles); any other click first
     # drops the selected ones, as the vertex tool does with its handles.
@@ -3288,7 +3330,9 @@ proc doubleClick(a: App, vi: int, m: Vec2) =
         a.clipFace = a.geo.faces[fi].verts.mapIt(a.geo.points[it])
       return
   of toolBrush:
-    if md.none and a.is3D(vi):
+    if md.none and (a.is3D(vi) or (a.geo != nil and a.geometryEditable)):
+      # The first click placed a point: the face's corners replace it. In 2D,
+      # the frontmost face under the mouse.
       let (fi, _) = a.faceUnder(vi, m)
       if fi >= 0:
         if a.assemblePoints.len > 0: a.assemblePoints.setLen max(0, a.assemblePoints.len - 1)
@@ -3771,6 +3815,21 @@ proc startLeftDrag(a: App, vi: int, pressPos: Vec2) =
           a.drag = Drag(kind: dkAssembleRect, view: vi, startMouse: pressPos, startTime: epochTime(),
                         startWorld: a.snapOnFace(p, fi), face: fi, piece: -1)
           return
+    elif a.geo != nil and a.geometryEditable:
+      # 2D views: the same on the view plane, at the depth of the last point
+      # (face -1: the rectangle lies across the view).
+      if md.only(s = true):
+        let s = a.assembleShape
+        let (hit, p) = a.polygonUnder(vi, pressPos, s)
+        if hit:
+          a.drag = Drag(kind: dkAssembleDup, view: vi, startMouse: pressPos, startTime: epochTime(),
+                        startWorld: p, axis: s.normal, face: -1, piece: -1)
+          return
+      if md.none:
+        a.drag = Drag(kind: dkAssembleRect, view: vi, startMouse: pressPos, startTime: epochTime(),
+                      startWorld: a.snapOnView(vi, pressPos, a.assembleDepth),
+                      axis: a.views[vi].cam.kind.axes.toViewer, face: -1, piece: -1)
+        return
   else: discard
   # Paint selection (Ctrl+drag; Ctrl+Shift for faces).
   if md.c and not md.al:
@@ -4322,12 +4381,18 @@ proc updateDrag(a: App, m: Vec2) =
       a.lastFace = fi
   of dkAssembleRect:
     let f = a.drag.face
-    let n = a.geo.normal(a.geo.faces[f])
-    let r = a.viewRay(a.drag.view, m)
-    let (ok, p) = r.planeHit(a.drag.startWorld, n)
-    if not ok: return
-    let q = a.snapOnFace(p, f)
     let s = a.drag.startWorld
+    var n, q: Vec3
+    if f >= 0:
+      n = a.geo.normal(a.geo.faces[f])
+      let r = a.viewRay(a.drag.view, m)
+      let (ok, p) = r.planeHit(s, n)
+      if not ok: return
+      q = a.snapOnFace(p, f)
+    else:
+      # A 2D view: on the view plane through the start.
+      n = a.drag.axis
+      q = a.snapOnView(a.drag.view, m, s)
     # A rectangle in the face plane, along the two world axes in it.
     let k = axisIndex(n)
     var u, v = vec3(0, 0, 0)

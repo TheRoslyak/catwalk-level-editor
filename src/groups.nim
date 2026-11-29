@@ -956,7 +956,7 @@ proc repairXforms(a: App) =
     if abs(a.groups[i].xform.det) < 1e-6 and a.linkedCount(a.groups[i].id) == 1:
       a.groups[i].xform = identityAffine()   # unlinked: nothing to place it by
       inc fixed
-  if fixed < bad.len: a.say(&"Groups: {bad.len - fixed} linked group(s) have a broken placement", true)
+  if fixed < bad.len: a.say(&"Groups: {bad.len - fixed} linked group(s) have a broken placement", warning = true)
 
 # --- saving -------------------------------------------------------------------------------------
 

@@ -6,7 +6,7 @@
 import std/[os, osproc, strutils, strformat, math, tables, sets, algorithm, times, sequtils, xmltree, xmlparser]
 import silky, vmath, bumpy, pixie
 import theme, ui, dialogs, icons, music, sky, menutree, colorpick, mcp, pictures, skyconvert, skyfit, tga
-import crashlog, shellopen
+import crashlog, shellopen, credits, lowpoly, splitmodel
 import particleevents, levelobjects, project, jobs, camera, render, geometry, geomops, objtemplates, appstate, viewtools,
   presets, library, thumbs, fieldchoices, fieldtypes, classes, files, soundscene, particlesim, ambients,
   modelimport, importedmodels
@@ -500,6 +500,29 @@ proc applyMcp*(a: App) =
       if e.portBlocked:
         a.setMcpPortIssue(&"MCP server: port {a.cfg.mcpPort} is taken or blocked. Click to change it in Settings.")
 
+proc openModelImport(a: App) =
+  ## File > Import > Models as furniture: the model, and its credit for
+  ## Third-party licenses.txt. The last file and credit stay.
+  a.modelImportOpen = true
+  a.modelImportError = ""
+  a.ui.navId = ""
+  a.ui.focusId = ""
+
+proc openLowPoly(a: App) =
+  ## Run > Add-Ons > High-to-Low Poly Converter. Its last choices stay.
+  a.lowPolyOpen = true
+  a.lowPolyError = ""
+  if a.lowPolyKeep <= 0: a.lowPolyKeep = 25
+  a.ui.navId = ""
+  a.ui.focusId = ""
+
+proc openSplitModel(a: App) =
+  ## Run > Add-Ons > Model Splitter. Its last choices stay.
+  a.splitOpen = true
+  a.splitError = ""
+  a.ui.navId = ""
+  a.ui.focusId = ""
+
 proc openSkyConvert(a: App) =
   ## Run > Add-Ons > Skybox Converter. Its last picture and choices stay.
   a.skyConvertOpen = true
@@ -582,10 +605,8 @@ proc importMenuItems(a: App, hasProj: bool): seq[MenuItem] =
       a.dialog = startDialog(dkOpenFiles, "sounds", "Import sounds", a.cfg.importDir("sounds"),
                              @SoundFormats, "Sounds")),
     item("New ambient sound...", "", hasProj and not a.busy, action = proc() = a.newAmbientSound()),
-    item("Models as furniture...", "", hasProj and a.geo != nil and not a.busy and a.dialog == nil, action = proc() =
-      a.dialog = startDialog(dkOpenFiles, "models", "Import models as furniture",
-                             a.cfg.importDir("models"),
-                             @ModelFormats, "Models (OBJ, glTF, Collada)"))]
+    item("Models as furniture...", "", hasProj and a.geo != nil and not a.busy, action = proc() =
+      a.openModelImport())]
 
 proc ambientMenuItems(a: App, hasProj: bool): seq[MenuItem] =
   ## File > Ambient sounds: each of the project's own ambients to edit (none: no submenu).
@@ -758,7 +779,11 @@ proc menus*(a: App): seq[(string, seq[MenuItem])] =
       openPath(a.proj.logPath)),
     sep(),
     subMenu("Add-Ons", @[item("Skybox Converter...", "", hasProj and not a.busy, action = proc() =
-      a.openSkyConvert())]),
+      a.openSkyConvert()),
+      item("High-to-Low Poly Converter...", "", hasProj and not a.busy, action = proc() =
+        a.openLowPoly()),
+      item("Model Splitter...", "", hasProj and not a.busy, action = proc() =
+        a.openSplitModel())]),
     subMenu("MCP server", a.mcpItems)])
   result.add ("Help", @[
     item("Catwalk README", "F1", true, action = proc() =
@@ -867,7 +892,7 @@ proc editParticleEvents(a: App, o: LevelObject, label: string, change: proc(root
   o.syncFromNode()
   a.push editCmd(label, @[o], before)
   if lost > 0:
-    a.say(&"{lost} action(s) named the one removed and now name action 0: check their Action", true)
+    a.say(&"{lost} action(s) named the one removed and now name action 0: check their Action", warning = true)
 
 proc classLabel(name: string): string
 proc classParents(a: App, key: string): seq[string]
@@ -1911,7 +1936,7 @@ proc drawToolOptions*(a: App, r: Rect) =
       if ok: a.moveSelection(d)
   of toolBrush:
     label &"Brush tool: {a.assemblePoints.len} point(s)."
-    label "Click faces to place points, double-click a face for its corners, drag on a face for a rectangle, Shift+drag a polygon to raise it."
+    label "Click faces to place points (on the grid in 2D views), double-click a face for its corners, drag on a face for a rectangle, Shift+drag a polygon to raise it."
     if button("opt.asmcreate", "Create (Enter)"): a.createAssembled()
     if button("opt.asmclear", "Clear (Esc)"): a.assemblePoints.setLen 0
   of toolVertex, toolEdge, toolFace:
@@ -4058,10 +4083,11 @@ proc placeAtView(a: App): Vec3 =
   if hit.kind != hkNone: return a.snapV(hit.point)
   a.snapV(cam.pos + cam.forward * 200)
 
-proc importModels*(a: App, files: seq[string], at = vec3(0, 0, 0), atGiven = false) =
+proc importModels*(a: App, files: seq[string], at = vec3(0, 0, 0), atGiven = false, credit = "") =
   ## Model files (File > Import > Models as furniture, MCP import_model) become
   ## furniture placed where the active view looks (or at at), side by side
-  ## along X when there are several, and selected.
+  ## along X when there are several, and selected. credit: theirs, for
+  ## Third-party licenses.txt (credits.nim); "" = none.
   if a.busy or a.proj == nil:
     a.say("Busy: import the models once the current job ends", true)
     return
@@ -4075,13 +4101,21 @@ proc importModels*(a: App, files: seq[string], at = vec3(0, 0, 0), atGiven = fal
   if models.len == 0: return
   let start = if atGiven: at else: a.placeAtView
   let app = a
-  a.startJob(importModelsJob(a.cfg, a.proj, models, proc(rs: seq[ImportedModel]) =
+  let credit = cleanCredit(credit)
+  var names: seq[string]
+  for f in models: names.add a.creditedClass(className(f), credit)
+  a.startJob(importModelsJob(a.cfg, a.proj, models, names = names, onDone = proc(rs: seq[ImportedModel]) =
     var objs: seq[LevelObject]
     var x = 0'f32
     var notes: seq[string]
     var warn = false
     for i, r0 in rs:
       var r = r0
+      r.credit = credit
+      if credit.len > 0:
+        app.proj.credits[r.name] = Credit(text: credit, file: r.file.extractFilename)
+        try: app.proj.save()
+        except CatchableError: discard
       if i > 0: x += rs[i - 1].size.x / 2 + 5 + r.size.x / 2
       let o = app.addImportedModel(r, start + vec3(x, 0, 0))
       if o == nil: return
@@ -4102,7 +4136,7 @@ proc importModels*(a: App, files: seq[string], at = vec3(0, 0, 0), atGiven = fal
     app.browserOpen.incl ImportedGroup
     app.clearSelection()
     for o in objs: o.selected = true
-    app.say("Imported as furniture: " & notes.join("; "), warn)))
+    app.say("Imported as furniture: " & notes.join("; "), warning = warn)))
 
 proc drawCornerAnims(a: App, corners: seq[(int, int)], baked: array[4, uint8], x: float32,
                      y: var float32, w: float32)
@@ -7393,7 +7427,7 @@ proc drawConsole(a: App, body: Rect) =
         ui.rect(rect(tx, y + sz.y, sz.x, 1), colAccentHover)
       ui.text(lines[i].text, vec2(tx, y), if hot: colAccentHover else: colAccent, FontSmall)
       continue
-    ui.text(lines[i].text, vec2(tx, y), if lines[i].error: colError else: colTextDim, FontSmall)
+    ui.text(lines[i].text, vec2(tx, y), if lines[i].error: colError elif lines[i].warning: colWarning else: colTextDim, FontSmall)
     if ui.hover(rect(tx, y, body.w, lineH)) and ui.hover(body): wantCursor = IBeamCursor
   ui.popClip()
   ui.scrollbar("console", body, maxScroll - a.logScroll, total + 8)
@@ -7786,7 +7820,11 @@ proc modifierHints(a: App): seq[seq[KeyHint]] =
       if a.objScaleShown: mouse.add ("Drag", "Furniture gizmo handle: scale all three axes")
       if noTool and pieces: mouse.add ("Drag", "Selected brush's face: extrude")
       if noTool and a.selFaces.len > 0 and not a.hasNodeSelection: mouse.add ("Drag", "Paint select faces")
-      if a.tool == toolBrush and in3D: mouse.add ("Drag", "On the polygon: raise it into a brush")
+      if a.tool == toolBrush:
+        # In a 2D view only when the polygon doesn't face it (polygonUnder).
+        let s = a.assembleShape
+        if in3D or (s.polygon and vi >= 0 and abs(s.normal.dot(a.views[vi].cam.kind.axes.toViewer)) <= 0.999):
+          mouse.add ("Drag", "On the polygon: raise it into a brush")
       if in3D: mouse.add ("Wheel", "Zoom")
   elif held == {'a'}:
     if drawing: mouse = @[("Drag", "Change height")]
@@ -7945,6 +7983,7 @@ proc drawStatus*(a: App) =
       if a.log.len > 0 and epochTime() - a.log[^1].time < 6:
         left.add "    " & a.log[^1].text
         if a.log[^1].error: col = colError
+        elif a.log[^1].warning: col = colWarning
     else:
       var parts: seq[string]
       if a.selPieces.len > 0: parts.add &"{a.selPieces.len} piece(s)"
@@ -7955,6 +7994,7 @@ proc drawStatus*(a: App) =
       if a.log.len > 0 and epochTime() - a.log[^1].time < 6:
         left.add "    " & a.log[^1].text
         if a.log[^1].error: col = colError
+        elif a.log[^1].warning: col = colWarning
     ui.textIn(ui.ellipsize(left, r.w * 0.65, FontSmall), rect(r.x + 8, r.y, r.w * 0.65, r.h), col, FontSmall)
   var right = &"grid {a.grid:g}" & (if a.snap: " (snap)" else: "")
   if a.hoverView >= 0 and a.views[a.hoverView].cam.kind != vk3D:
@@ -8520,6 +8560,427 @@ proc drawSkyConvert*(a: App) =
     a.skyConvertOpen = false
     ui.focusId = ""
   if a.skyConvertOpen: discard ui.tabNavigate(firstStop)
+
+const CreditHint = "\"Model\" (link) by Author is licensed under Creative Commons Attribution (link)."
+
+proc creditRows(a: App, id: string, x: float32, y: var float32, w: float32, on: var bool, text: var string) =
+  ## The Credits toggle and, while it's on, the credit's text area.
+  let ui = a.ui
+  discard ui.checkbox(id & ".on", vec2(x, y), "Credits", on)
+  ui.text("Lists it in " & LicensesFile & " while the model is in the level",
+          vec2(x + 96, y + 3), colTextDim, FontSmall)
+  y += 30
+  if on:
+    let h = ui.textAreaHeight(text, w, 3, 8)
+    discard ui.textArea(id & ".text", rect(x, y, w, h), text, CreditHint)
+    y += h + 8
+
+proc creditsHeight(a: App, on: bool, text: string, w: float32): float32 =
+  30 + (if on: a.ui.textAreaHeight(text, w, 3, 8) + 8 else: 0)
+
+proc fileListText*(files: seq[string]): string =
+  ## Picked files as a file field shows them: one as it is, several each in
+  ## quotes, as Windows' file dialog shows them.
+  if files.len == 1: files[0] else: files.mapIt("\"" & it & "\"").join(" ")
+
+proc parseFileList*(s: string): seq[string] =
+  ## A file field's files (fileListText): the quoted paths, else the whole
+  ## text as one path. Each one once.
+  let t = s.strip
+  if '"' in t:
+    var k = 0
+    while true:
+      let a = t.find('"', k)
+      if a < 0: break
+      let b = t.find('"', a + 1)
+      if b < 0:
+        let f = t[a + 1 .. ^1].strip
+        if f.len > 0 and f notin result: result.add f
+        break
+      let f = t[a + 1 ..< b].strip
+      if f.len > 0 and f notin result: result.add f
+      k = b + 1
+  elif t.len > 0: result.add t
+
+proc modelFilesProblem(files: seq[string], what: string): string =
+  ## Why the model files can't be taken ("" = they can).
+  if files.len == 0: return "Pick the " & what
+  for f in files:
+    if not fileExists(f): return "File not found: " & f.extractFilename
+    if not f.isModelFile:
+      return "Not a model Catwalk reads (" & ModelFormats.join(", ") & "): " & f.extractFilename
+
+proc drawModelImport*(a: App) =
+  ## File > Import > Models as furniture: the model files and, when Credits
+  ## is on, their credit (credits.nim). Import places them where the view
+  ## looks, side by side.
+  if not a.modelImportOpen: return
+  const (BoxW, Pad) = (600'f32, 16'f32)
+  let ui = a.ui
+  let firstStop = ui.tabStops.len
+  let innerW = BoxW - Pad * 2
+  let boxH = 196 + a.creditsHeight(a.modelImportCreditOn, a.modelImportCredit, innerW)
+  ui.sk.pushLayer(PopupsLayer)
+  ui.rect(rect(0, 0, ui.size.x, ui.size.y), colScrim)
+  let box = rect(floor((ui.size.x - BoxW) / 2), max(0'f32, floor((ui.size.y - boxH) / 2)), BoxW, boxH)
+  ui.rect(box, colPopup)
+  ui.border(box, colBorder)
+  ui.text("Import Models as Furniture", vec2(box.x + Pad, box.y + 12), colText, FontTitle)
+  let x = box.x + Pad
+  var y = box.y + 46
+  ui.text("Model files", vec2(x, y), colTextDim, FontSmall)
+  y += 18
+  discard ui.textField("modelimport.file", rect(x, y, innerW - 96, 28), a.modelImportFile)
+  let files = parseFileList(a.modelImportFile)
+  if ui.textButton("modelimport.browse", rect(x + innerW - 88, y, 88, 28), "Browse...") and a.dialog == nil:
+    a.dialog = startDialog(dkOpenFiles, "modelfile", "Import models as furniture",
+                           if files.len > 0: files[0].parentDir else: a.cfg.importDir("models"),
+                           @ModelFormats, "Models (OBJ, glTF, Collada, FBX)")
+  y += 32
+  ui.text("OBJ, glTF, Collada or binary FBX; placed side by side where the view looks", vec2(x, y), colTextDim, FontSmall)
+  y += 30
+  a.creditRows("modelimport.credit", x, y, innerW, a.modelImportCreditOn, a.modelImportCredit)
+  let by = box.y + box.h - 46
+  if a.modelImportError.len > 0:
+    ui.text(ui.ellipsize(a.modelImportError, innerW, FontSmall), vec2(x, by - 22), colError, FontSmall)
+  var choice = ""
+  if ui.textButton("modelimport.ok", rect(box.x + box.w - 200, by, 88, 30), "Import", primary = true) and
+     not a.busy: choice = "ok"
+  if ui.textButton("modelimport.cancel", rect(box.x + box.w - 104, by, 88, 30), "Cancel") or
+     (ui.window.buttonPressed[KeyEscape] and ui.focusId.len == 0 and choice.len == 0): choice = "cancel"
+  ui.sk.popLayer()
+  ui.captured = true
+  if choice == "ok":
+    let credit = cleanCredit(a.modelImportCredit)
+    let problem = modelFilesProblem(files, "model files")
+    if problem.len > 0: a.modelImportError = problem
+    elif a.modelImportCreditOn and credit.len == 0:
+      a.modelImportError = "Type or paste the credit, or turn Credits off"
+    else:
+      a.modelImportOpen = false
+      ui.focusId = ""
+      a.cfg.noteImportDir("models", files[0].parentDir)
+      a.importModels(files, credit = if a.modelImportCreditOn: credit else: "")
+  elif choice == "cancel":
+    a.modelImportOpen = false
+    ui.focusId = ""
+  if a.modelImportOpen: discard ui.tabNavigate(firstStop)
+
+proc lowPolyDefaultOut(srcs: seq[string]): string =
+  ## One model: its OBJ next to it. Several: the folder of the first.
+  if srcs.len == 0: ""
+  elif srcs.len == 1: srcs[0].parentDir / srcs[0].splitFile.name & "_low.obj"
+  else: srcs[0].parentDir
+
+proc lowPolyPairs(srcs: seq[string], output: string): seq[(string, string)] =
+  ## (source, OBJ written) for each model. Several go into the output folder
+  ## as <name>_low.obj, two of the same name as <name>_low_2.obj and so on.
+  if srcs.len == 1:
+    var dst = output
+    if dst.len > 0 and dst.splitFile.ext.len == 0: dst.add ".obj"
+    return @[(srcs[0], dst)]
+  var used: HashSet[string]
+  for src in srcs:
+    let stem = src.splitFile.name & "_low"
+    var name = stem & ".obj"
+    var n = 2
+    while name.toLowerAscii in used:
+      name = stem & "_" & $n & ".obj"
+      inc n
+    used.incl name.toLowerAscii
+    result.add (src, output / name)
+
+proc drawLowPoly*(a: App) =
+  ## Run > Add-Ons > High-to-Low Poly Converter (lowpoly.nim): models with
+  ## fewer faces written as OBJs (one to a file, several into a folder), and
+  ## imported as furniture when Import is on (with their credit, as File >
+  ## Import > Models as furniture takes it).
+  if not a.lowPolyOpen: return
+  const (BoxW, Pad) = (600'f32, 16'f32)
+  let ui = a.ui
+  let firstStop = ui.tabStops.len
+  let innerW = BoxW - Pad * 2
+  let srcs = parseFileList(a.lowPolyFile)
+  let many = srcs.len > 1
+  # A typed output was for one model (a file) or several (a folder).
+  if a.lowPolyOutTyped and a.lowPolyOutMany != many: a.lowPolyOutTyped = false
+  if not a.lowPolyOutTyped: a.lowPolyOut = lowPolyDefaultOut(srcs)
+  let boxH = 352 + (if a.lowPolyImport: a.creditsHeight(a.lowPolyCreditOn, a.lowPolyCredit, innerW) else: 0)
+  ui.sk.pushLayer(PopupsLayer)
+  ui.rect(rect(0, 0, ui.size.x, ui.size.y), colScrim)
+  let box = rect(floor((ui.size.x - BoxW) / 2), max(0'f32, floor((ui.size.y - boxH) / 2)), BoxW, boxH)
+  ui.rect(box, colPopup)
+  ui.border(box, colBorder)
+  ui.text("High-to-Low Poly Converter", vec2(box.x + Pad, box.y + 12), colText, FontTitle)
+  let x = box.x + Pad
+  var y = box.y + 46
+  # Sources.
+  ui.text("Source models", vec2(x, y), colTextDim, FontSmall)
+  y += 18
+  discard ui.textField("lowpoly.file", rect(x, y, innerW - 96, 28), a.lowPolyFile)
+  if ui.textButton("lowpoly.browse", rect(x + innerW - 88, y, 88, 28), "Browse...") and a.dialog == nil:
+    a.dialog = startDialog(dkOpenFiles, "lowpolysrc", "Models to convert",
+                           if srcs.len > 0: srcs[0].parentDir else: a.cfg.importDir("models"),
+                           @ModelFormats, "Models (OBJ, glTF, Collada, FBX)")
+  y += 40
+  # How much stays.
+  ui.text("Triangles kept", vec2(x, y), colTextDim, FontSmall)
+  y += 18
+  discard ui.slider("lowpoly.keep", rect(x + 8, y, innerW - 120, 22), a.lowPolyKeep, 1, 100, 1)
+  ui.text($a.lowPolyKeep.round.int & " %", vec2(x + innerW - 96, y + 1), colText)
+  y += 26
+  ui.text("UV seams, open borders and material borders keep their shape; flat pairs become quads",
+          vec2(x, y), colTextDim, FontSmall)
+  y += 18
+  ui.text("Cylinders, pipes, tires and other round shapes lose whole sides and rings: they stay round",
+          vec2(x, y), colTextDim, FontSmall)
+  y += 30
+  # Output.
+  ui.text(if many: "Output folder (each model as <name>_low.obj, its textures next to it)"
+          else: "Output file (OBJ, its textures copied next to it)", vec2(x, y), colTextDim, FontSmall)
+  y += 18
+  let ev = ui.textField("lowpoly.out", rect(x, y, innerW - 96, 28), a.lowPolyOut)
+  if eeChanged in ev:
+    a.lowPolyOutTyped = a.lowPolyOut.strip.len > 0
+    a.lowPolyOutMany = many
+  if ui.textButton("lowpoly.outbrowse", rect(x + innerW - 88, y, 88, 28), "Browse...") and a.dialog == nil:
+    if many:
+      let start = if dirExists(a.lowPolyOut.strip): a.lowPolyOut.strip else: a.cfg.importDir("models")
+      a.dialog = startDialog(dkOpenDir, "lowpolyoutdir", "Folder for the low poly models", start, @[], "")
+    else:
+      let start = if a.lowPolyOut.strip.len > 0: a.lowPolyOut.strip else: a.cfg.importDir("models")
+      a.dialog = startDialog(dkSaveFile, "lowpolyout", "Save the low poly model as", start, @["obj"], "Wavefront OBJ")
+  y += 40
+  # Import.
+  discard ui.checkbox("lowpoly.import", vec2(x, y), "Import", a.lowPolyImport)
+  ui.text(if many: "Places the results in the level as furniture, side by side"
+          else: "Places the result in the level as furniture", vec2(x + 96, y + 3), colTextDim, FontSmall)
+  y += 30
+  if a.lowPolyImport: a.creditRows("lowpoly.credit", x, y, innerW, a.lowPolyCreditOn, a.lowPolyCredit)
+  let by = box.y + box.h - 46
+  if a.lowPolyError.len > 0:
+    ui.text(ui.ellipsize(a.lowPolyError, innerW, FontSmall), vec2(x, by - 22),
+            if a.lowPolyAsk: colWarning else: colError, FontSmall)
+  var choice = ""
+  if ui.textButton("lowpoly.ok", rect(box.x + box.w - 200, by, 88, 30), "Convert", primary = true) and
+     not a.busy: choice = "ok"
+  if ui.textButton("lowpoly.cancel", rect(box.x + box.w - 104, by, 88, 30), "Cancel") or
+     (ui.window.buttonPressed[KeyEscape] and ui.focusId.len == 0 and choice.len == 0): choice = "cancel"
+  ui.sk.popLayer()
+  ui.captured = true
+  if choice == "ok":
+    let output = a.lowPolyOut.strip
+    let credit = cleanCredit(a.lowPolyCredit)
+    let problem = modelFilesProblem(srcs, if many: "models to convert" else: "model to convert")
+    let pairs = if problem.len == 0 and output.len > 0: lowPolyPairs(srcs, output) else: @[]
+    var replacesSource = false
+    var existing: seq[string]
+    for (_, dst) in pairs:
+      for src in srcs:
+        if samePath(dst, src): replacesSource = true
+      if fileExists(dst): existing.add dst.extractFilename
+    let again = if existing.len == 1: existing[0] & " exists: Convert again to replace it"
+                else: $existing.len & " of the files exist: Convert again to replace them"
+    a.lowPolyAsk = false
+    if problem.len > 0: a.lowPolyError = problem
+    elif output.len == 0: a.lowPolyError = if many: "Name the output folder" else: "Name the output file"
+    elif many and fileExists(output): a.lowPolyError = output.lastPathPart & " is a file: pick a folder"
+    elif not many and pairs[0][1].splitFile.ext.toLowerAscii != ".obj":
+      a.lowPolyError = "The output is written as an OBJ: name it .obj"
+    elif replacesSource: a.lowPolyError = "The output would replace a source: pick another " &
+                                          (if many: "folder" else: "file")
+    elif a.lowPolyImport and a.lowPolyCreditOn and credit.len == 0:
+      a.lowPolyError = "Type or paste the credit, or turn Credits off"
+    elif existing.len > 0 and a.lowPolyError != again:
+      a.lowPolyError = again
+      a.lowPolyAsk = true
+    else:
+      a.lowPolyOpen = false
+      a.lowPolyError = ""
+      ui.focusId = ""
+      a.cfg.noteImportDir("models", srcs[0].parentDir)
+      let app = a
+      let keep = a.lowPolyKeep / 100
+      let importIt = a.lowPolyImport
+      let credit = if a.lowPolyCreditOn: credit else: ""
+      a.startJob(lowPolyJob(pairs, keep, a.proj.logPath, a.proj.buildDir / "import" / "lowpoly",
+                            proc(rs: seq[LowPolyResult]) =
+        var made: seq[string]
+        for r in rs:
+          if r.error.len > 0:
+            app.say("High-to-Low Poly Converter: " & r.error, true)
+            continue
+          var msg = &"High-to-Low Poly Converter: {r.file.extractFilename} has {r.after} triangles of {r.before}"
+          if r.after.float > r.before.float * keep * 1.1 + 2:
+            msg.add " (as few as it takes without tearing its UV seams or borders)"
+          for w in r.warnings: msg.add "; " & w
+          app.say(msg, warning = r.warnings.len > 0)
+          made.add r.file
+        if importIt and made.len > 0: app.pendingModelImports.add (made, credit)))
+  elif choice == "cancel":
+    a.lowPolyOpen = false
+    ui.focusId = ""
+  if a.lowPolyOpen: discard ui.tabNavigate(firstStop)
+
+proc splitDefaultOut(srcs: seq[string]): string =
+  ## One model: "<name> pieces" next to it. Several: the folder of the first.
+  if srcs.len == 0: ""
+  elif srcs.len == 1: srcs[0].parentDir / srcs[0].splitFile.name & " pieces"
+  else: srcs[0].parentDir
+
+proc splitPairs(srcs: seq[string], output: string): seq[(string, string)] =
+  ## (source, folder of its pieces) for each model. Several each get a
+  ## "<name> pieces" folder in the output folder ("<name> pieces 2" for a
+  ## second model of that name).
+  if srcs.len == 1: return @[(srcs[0], output)]
+  var used: HashSet[string]
+  for src in srcs:
+    let stem = src.splitFile.name & " pieces"
+    var name = stem
+    var n = 2
+    while name.toLowerAscii in used:
+      name = stem & " " & $n
+      inc n
+    used.incl name.toLowerAscii
+    result.add (src, output / name)
+
+proc drawSplitModel*(a: App) =
+  ## Run > Add-Ons > Model Splitter (splitmodel.nim): each piece of a model
+  ## (its objects, or its loose parts) as its own OBJ in a folder, centered,
+  ## its origin at its lowest point or its middle; several models each get a
+  ## folder in the output folder. Imported as furniture when Import is on
+  ## (with their credit, as File > Import > Models as furniture takes it).
+  if not a.splitOpen: return
+  const (BoxW, Pad) = (600'f32, 16'f32)
+  let ui = a.ui
+  let firstStop = ui.tabStops.len
+  let innerW = BoxW - Pad * 2
+  let srcs = parseFileList(a.splitFile)
+  let many = srcs.len > 1
+  # A typed output was for one model (its pieces) or several (their folders).
+  if a.splitOutTyped and a.splitOutMany != many: a.splitOutTyped = false
+  if not a.splitOutTyped: a.splitOut = splitDefaultOut(srcs)
+  let boxH = 408 + (if a.splitImport: a.creditsHeight(a.splitCreditOn, a.splitCredit, innerW) else: 0)
+  ui.sk.pushLayer(PopupsLayer)
+  ui.rect(rect(0, 0, ui.size.x, ui.size.y), colScrim)
+  let box = rect(floor((ui.size.x - BoxW) / 2), max(0'f32, floor((ui.size.y - boxH) / 2)), BoxW, boxH)
+  ui.rect(box, colPopup)
+  ui.border(box, colBorder)
+  ui.text("Model Splitter", vec2(box.x + Pad, box.y + 12), colText, FontTitle)
+  let x = box.x + Pad
+  var y = box.y + 46
+  # Sources.
+  ui.text("Source models", vec2(x, y), colTextDim, FontSmall)
+  y += 18
+  discard ui.textField("split.file", rect(x, y, innerW - 96, 28), a.splitFile)
+  if ui.textButton("split.browse", rect(x + innerW - 88, y, 88, 28), "Browse...") and a.dialog == nil:
+    a.dialog = startDialog(dkOpenFiles, "splitsrc", "Models to split",
+                           if srcs.len > 0: srcs[0].parentDir else: a.cfg.importDir("models"),
+                           @ModelFormats, "Models (OBJ, glTF, Collada, FBX)")
+  y += 40
+  # Pieces.
+  ui.text("Pieces", vec2(x, y), colTextDim, FontSmall)
+  y += 20
+  if ui.radioButton("split.objects", vec2(x, y), "Objects", not a.splitLoose): a.splitLoose = false
+  if ui.radioButton("split.loose", vec2(x + 200, y), "Loose parts", a.splitLoose): a.splitLoose = true
+  y += 24
+  ui.text(if a.splitLoose: "Faces that don't touch become pieces of their own, within each object"
+          else: "Each object in the file is a piece", vec2(x, y), colTextDim, FontSmall)
+  y += 30
+  # Origin.
+  ui.text("Origin", vec2(x, y), colTextDim, FontSmall)
+  y += 20
+  if ui.radioButton("split.bottom", vec2(x, y), "Lowest point", not a.splitCenter): a.splitCenter = false
+  if ui.radioButton("split.center", vec2(x + 200, y), "Center", a.splitCenter): a.splitCenter = true
+  y += 24
+  ui.text(if a.splitCenter: "Each piece is centered, its origin in its middle"
+          else: "Each piece is centered, its origin at the bottom: it stands where it's put",
+          vec2(x, y), colTextDim, FontSmall)
+  y += 30
+  # Output.
+  ui.text(if many: "Output folder (a \"<name> pieces\" folder per model, an OBJ per piece)"
+          else: "Output folder (an OBJ per piece, their textures copied next to them)",
+          vec2(x, y), colTextDim, FontSmall)
+  y += 18
+  let ev = ui.textField("split.out", rect(x, y, innerW - 96, 28), a.splitOut)
+  if eeChanged in ev:
+    a.splitOutTyped = a.splitOut.strip.len > 0
+    a.splitOutMany = many
+  if ui.textButton("split.outbrowse", rect(x + innerW - 88, y, 88, 28), "Browse...") and a.dialog == nil:
+    let start = if a.splitOut.strip.len > 0 and dirExists(a.splitOut.strip): a.splitOut.strip
+                elif srcs.len > 0: srcs[0].parentDir else: a.cfg.importDir("models")
+    a.dialog = startDialog(dkOpenDir, "splitout", if many: "Folder for the models' pieces" else: "Folder for the pieces",
+                           start, @[], "")
+  y += 40
+  # Import.
+  discard ui.checkbox("split.import", vec2(x, y), "Import", a.splitImport)
+  ui.text("Places the pieces in the level as furniture, side by side", vec2(x + 96, y + 3), colTextDim, FontSmall)
+  y += 30
+  if a.splitImport: a.creditRows("split.credit", x, y, innerW, a.splitCreditOn, a.splitCredit)
+  let by = box.y + box.h - 46
+  if a.splitError.len > 0:
+    ui.text(ui.ellipsize(a.splitError, innerW, FontSmall), vec2(x, by - 22),
+            if a.splitAsk: colWarning else: colError, FontSmall)
+  var choice = ""
+  if ui.textButton("split.ok", rect(box.x + box.w - 200, by, 88, 30), "Split", primary = true) and
+     not a.busy: choice = "ok"
+  if ui.textButton("split.cancel", rect(box.x + box.w - 104, by, 88, 30), "Cancel") or
+     (ui.window.buttonPressed[KeyEscape] and ui.focusId.len == 0 and choice.len == 0): choice = "cancel"
+  ui.sk.popLayer()
+  ui.captured = true
+  if choice == "ok":
+    let output = a.splitOut.strip
+    let credit = cleanCredit(a.splitCredit)
+    let problem = modelFilesProblem(srcs, if many: "models to split" else: "model to split")
+    let pairs = if problem.len == 0 and output.len > 0: splitPairs(srcs, output) else: @[]
+    var full: seq[string]       # Folders that already hold files.
+    var notDir = ""
+    for (_, dir) in pairs:
+      if fileExists(dir): notDir = dir.lastPathPart
+      elif dirExists(dir):
+        for _ in walkDir(dir):
+          full.add dir.lastPathPart
+          break
+    if fileExists(output): notDir = output.lastPathPart
+    let again = if full.len == 1: full[0] & " isn't empty: Split again to write into it"
+                else: $full.len & " of the folders aren't empty: Split again to write into them"
+    a.splitAsk = false
+    if problem.len > 0: a.splitError = problem
+    elif output.len == 0: a.splitError = "Name the output folder"
+    elif notDir.len > 0: a.splitError = notDir & " is a file: pick a folder"
+    elif a.splitImport and a.splitCreditOn and credit.len == 0:
+      a.splitError = "Type or paste the credit, or turn Credits off"
+    elif full.len > 0 and a.splitError != again:
+      a.splitError = again
+      a.splitAsk = true
+    else:
+      a.splitOpen = false
+      a.splitError = ""
+      ui.focusId = ""
+      a.cfg.noteImportDir("models", srcs[0].parentDir)
+      let app = a
+      let importIt = a.splitImport
+      let credit = if a.splitCreditOn: credit else: ""
+      let by = if a.splitLoose: sbLoose else: sbObjects
+      a.startJob(splitJob(pairs, by, if a.splitCenter: soCenter else: soBottom,
+                          a.proj.logPath, a.proj.buildDir / "import" / "split", proc(rs: seq[SplitResult]) =
+        var made: seq[string]
+        for r in rs:
+          if r.error.len > 0:
+            app.say("Model Splitter: " & r.error, true)
+            continue
+          let name = r.source.extractFilename
+          var msg = &"Model Splitter: {r.files.len} pieces of {name} in {r.dir}"
+          if r.files.len == 1: msg = &"Model Splitter: {name} is one piece, in {r.files[0]}"
+          if r.files.len == 1 and by == sbObjects: msg.add " (Loose parts splits it where its faces don't touch)"
+          for w in r.warnings: msg.add "; " & w
+          app.say(msg, warning = r.warnings.len > 0)
+          made.add r.files
+        if importIt and made.len > 0: app.pendingModelImports.add (made, credit)))
+  elif choice == "cancel":
+    a.splitOpen = false
+    ui.focusId = ""
+  if a.splitOpen: discard ui.tabNavigate(firstStop)
 
 proc drawSkyImport*(a: App) =
   ## After Import custom sky...: a row per picture with the side it goes on.

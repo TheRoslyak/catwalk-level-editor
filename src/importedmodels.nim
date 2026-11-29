@@ -2,7 +2,7 @@
 ## in the Imported models group, to place again in any level. Each one is a
 ## folder in ~/.local/share/catwalk/imported/ (%LOCALAPPDATA%\catwalk\imported),
 ## next to the entity library but not part of it (rebuilding that keeps them):
-##   entry.json      its name, class, source file and size
+##   entry.json      its name, class, source file, size and credit
 ##   geometry.json   its faces in object space (Catwalk's geometry.json format)
 ##   <TEXTURE>.tga   the textures they use, as the import made them
 ##   preview.png     the browser's tile
@@ -53,7 +53,7 @@ proc saveImported*(r: ImportedModel, imagesDir: string): string =
   if not m.isEmpty: m.renderTo(tmp / "preview.png")
   writeFile(tmp / "entry.json", pretty(%*{"version": EntryVersion, "name": result, "class": r.name,
     "file": source, "faces": r.faces, "size": [r.size.x, r.size.y, r.size.z], "textures": r.textures,
-    "time": $int64(epochTime() * 1000)}))
+    "time": $int64(epochTime() * 1000), "credit": r.credit}))
   if dirExists(dir): removeDir(dir)
   moveDir(tmp, dir)
 
@@ -71,7 +71,7 @@ proc loadImported*(): seq[Preset] =
         detail.add " · " & size.mapIt($it.getFloat.round.int).join(" x ") & " units"
       var p = Preset(group: ImportedGroup, label: j["name"].getStr, detail: detail, tag: "FURN",
                      xml: furnitureXml(j{"class"}.getStr), prefab: "geometry.json", imported: dir,
-                     importStamp: j{"time"}.getStr)
+                     importStamp: j{"time"}.getStr, credit: j{"credit"}.getStr)
       for t in j{"textures"}.getElems: p.textures.add t.getStr
       result.add p
     except CatchableError: discard   # Half written or damaged: not listed.

@@ -301,7 +301,7 @@ proc ensureScripts(a: App) =
     a.scripts.defs = loadBslDefs(oniExePath(a.cfg.aeDir))
     if a.scripts.defs.error.len > 0 and not defsSaid:
       defsSaid = true
-      a.say("Scripts: " & a.scripts.defs.error & "; the game's commands won't be listed", true)
+      a.say("Scripts: " & a.scripts.defs.error & "; the game's commands won't be listed", warning = true)
 
 proc refreshScripts(a: App) =
   ## Keeps the file list, the closed files' declarations and the index current.

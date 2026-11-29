@@ -192,9 +192,9 @@ furniture classes: each piece is level geometry linked to its object, so the lib
 keeps that geometry and its textures, and placing one adds them to the level.
 
 **File > Import > Models as furniture...** brings in your own models the same way: OBJ
-(with its MTL), glTF (.gltf, .glb) and Collada (.dae) files, from Blender or anywhere
-else. Each file becomes one piece of furniture where the view looks (several files go
-side by side), standing on its bottom: a meter becomes 10 Oni units (Konoko is about 17
+(with its MTL), glTF (.gltf, .glb), Collada (.dae) and binary FBX files, from Blender or
+anywhere else. Pick the files in the window that opens; each model becomes one piece of
+furniture where the view looks (several go side by side), standing on its bottom: a meter becomes 10 Oni units (Konoko is about 17
 tall), so resize it with the Scale tool or the Scale row if it comes in too big or too
 small. Its textures are added to the project's own (Custom), at most 256×256 so the
 furniture needs nothing from Arklite in the game; a material with no texture keeps its
@@ -209,6 +209,34 @@ keeps them). Importing the same file again replaces its entry; another file with
 name gets `_2`. Right click one to remove it from the browser: furniture already placed
 from it stays. When a level already has a different picture under one of the model's
 texture names, placing the model adds its own as `_2` and uses that.
+
+Turn on **Credits** in the import window to type or paste the models' credit, such as
+`"Model" (link) by Author is licensed under Creative Commons Attribution (link).`. The
+project's `Third-party licenses.txt` then lists it under `Model: <furniture class>` for as
+long as the model is in the level: delete the furniture and its entry goes (the Console
+says so), undo and it comes back. Your own lines in that file, after a blank line, stay as
+they are, and so does an entry you edit. Build copies the file next to the level, so it
+ships with the map. The credit stays with the model in the Entity Browser too.
+
+**Run > Add-Ons > High-to-Low Poly Converter...** makes models with fewer faces: pick
+the models, how many of their triangles to keep, and the OBJ to write (its textures are
+copied next to it); several models go into one folder, each as `<name>_low.obj`. Every corner it keeps is one of the model's own, so the textures stay
+where they were; UV seams, open edges and material borders keep their shape, and pairs of
+triangles that lie flat become quads again. Round shapes (cylinders, pipes, tires,
+cones) lose whole sides and rings at a time, so they stay round with fewer sides. Some models can't go as low as asked without
+tearing those apart: the Console says how many it kept. Tick **Import** to place the
+results as furniture right away, with their credit if you give one.
+
+**Run > Add-Ons > Model Splitter...** takes a model with many things in it (an asset
+pack of cans, crates or chairs) and saves each one as its own OBJ in a folder, named after
+it, with its textures copied next to them. Several models each get a `<name> pieces`
+folder in the folder you pick. **Pieces** picks what counts as one: the
+file's **Objects**, or **Loose parts** (faces that don't touch, within each object).
+Each piece is centered; **Origin** puts it at the **Lowest point**, so the piece stands
+where it's placed, or in its **Center**. Splitting into a folder that already has files
+asks once more; pieces from an earlier split are replaced, and any other file stays (a
+piece whose name is taken gets `_2`). Tick **Import** to place all the pieces as
+furniture right away, side by side, with their credit if you give one.
 
 The first time a level is open, Catwalk loads what it takes from the game in the
 background while you work: the entity library, then level 0's skies, particles and
@@ -589,7 +617,7 @@ Tools (press the key again or Esc to leave; Shift+Esc always leaves):
 
 | | |
 |---|---|
-| B | Brush tool: click faces to place points, double-click a face for its corners, drag for a rectangle, Shift+drag to stretch the shape; Enter builds the brush |
+| B | Brush tool: click faces to place points (on the grid in 2D views), double-click a face for its corners, drag for a rectangle, Shift+drag to stretch the shape; Enter builds the brush |
 | V, E, F | Vertex, edge, face tools: click/drag handles (Ctrl toggles), drag empty space to lasso, arrows move them, Delete removes corners. Brushes stay convex. |
 | C | Clip: click or drag points (2D anywhere, 3D on faces), drag them to adjust, double-click a face to clip along it; Enter applies, Ctrl+Enter switches the side kept, Delete removes the last point. With faces selected it cuts those faces instead of whole pieces; parts dropped are deleted, and their pieces stop being brushes |
 | Spin extrude (toolbar, Tools menu) | Turns the selected faces (Shift+click) around an anchor into a bend made of brushes, one per segment: a rail's end face round its inner corner makes the curve to the next rail. Click or drag to place the anchor (it snaps to a corner within 12 pixels, else onto the face under the mouse or the grid), or type it; arrows nudge it. The options strip sets the world axis through it (X, Y, Z), the angle (up to 360°) and the segments (up to 64), shows why it can't be made when it can't, and draws the brushes textured until Enter or Apply makes them. A face turns the way it faces. Each segment's sides look like the face beside the edge they come from (the rail's top and sides), their texture running on around the bend; its ends look like the face. With Group on, several brushes become one group, unless the face's piece is in a group: then they join it. Esc removes the anchor, then leaves the tool |

@@ -10,7 +10,7 @@ import collada, levelobjects, project, jobs, camera, render, geometry, geomops, 
   presets, library, fieldchoices, lighting, files, scriptedit, particlesim, modelimport,
   importedmodels
 from music import setMusicVolume, setProjectAmbients
-import ambients
+import ambients, credits
 
 const
   GridSizes* = [0.125'f32, 0.25, 0.5, 1, 2, 4, 8, 16, 32, 64, 128, 256]
@@ -343,7 +343,8 @@ type
 
   LogLine* = object
     text*: string
-    error*: bool
+    error*: bool                ## Red: something failed or can't be done.
+    warning*: bool              ## Yellow: it was done, but look at this.
     time*: float
 
   Issue* = object
@@ -752,6 +753,36 @@ type
     skyImportScroll*: float32
     skyConvertOpen*: bool           ## Run > Add-Ons > Skybox Converter is up.
     aeMapOpen*: bool                ## File > Import map from AE is up.
+    modelImportOpen*: bool          ## File > Import > Models as furniture is up.
+    modelImportFile*: string        ## Its model files (panels.fileListText).
+    modelImportCreditOn*: bool      ## Its Credits toggle...
+    modelImportCredit*: string      ## ...and text.
+    modelImportError*: string
+    lowPolyOpen*: bool              ## Run > Add-Ons > High-to-Low Poly Converter is up.
+    lowPolyFile*: string            ## Its source models (panels.fileListText).
+    lowPolyOut*: string             ## The OBJ it writes (several sources: the folder).
+    lowPolyOutTyped*: bool          ## The output was typed or picked: it no longer follows the sources.
+    lowPolyOutMany*: bool           ## ...for several sources (a folder), not one (a file).
+    lowPolyKeep*: float             ## Percent of the triangles kept.
+    lowPolyImport*: bool            ## Import the result as furniture.
+    lowPolyCreditOn*: bool
+    lowPolyCredit*: string
+    lowPolyError*: string
+    lowPolyAsk*: bool               ## lowPolyError is the "Convert again to replace" note (yellow).
+    splitOpen*: bool                ## Run > Add-Ons > Model Splitter is up.
+    splitFile*: string              ## Its source models (panels.fileListText).
+    splitOut*: string               ## The folder it writes the pieces into.
+    splitOutTyped*: bool            ## The folder was typed or picked: it no longer follows the sources.
+    splitOutMany*: bool             ## ...for several sources (their folders' folder), not one.
+    splitLoose*: bool               ## Pieces are loose parts, not the file's objects.
+    splitCenter*: bool              ## Origin at the middle, not the bottom center.
+    splitImport*: bool              ## Import the pieces as furniture.
+    splitCreditOn*: bool
+    splitCredit*: string
+    splitError*: string
+    splitAsk*: bool                 ## splitError is the "Split again to write into" note (yellow).
+    pendingModelImports*: seq[(seq[string], string)]  ## (model files, credit) to import once the current job ends.
+    creditsSeen*: (int, string)     ## objEpoch and project dir syncCredits last looked at.
     aeMapLevels*: seq[int]          ## Its AE maps (level numbers), looked up when it opened.
     aeMapTitles*: Table[int, string] ## Their names, from level 0.
     aeMapPick*: int                 ## Index into aeMapLevels (-1 = none).
@@ -805,9 +836,11 @@ proc snapV*(a: App, v: Vec3): Vec3 =
   let g = a.grid
   vec3(snapTo(v.x, g), snapTo(v.y, g), snapTo(v.z, g))
 
-proc say*(a: App, msg: string, error = false) =
-  a.log.add LogLine(text: msg, error: error, time: epochTime())
-  logLine(msg, error)
+proc say*(a: App, msg: string, error = false, warning = false) =
+  ## A Console line: plain, an error (red: failed, can't) or a warning
+  ## (yellow: done, but worth a look).
+  a.log.add LogLine(text: msg, error: error, warning: warning and not error, time: epochTime())
+  logLine(msg, error, warning and not error)
   if a.log.len > 2000:
     a.log.delete(0)
     inc a.logDropped
@@ -854,7 +887,7 @@ proc defaultFov*(a: App): float32 =
 
 proc setupOpen*(a: App): bool = a.setupWin != nil and a.setupWin.visible
 
-proc modalOpen*(a: App): bool = a.setupOpen or a.settingsOpen or a.savePrompt != nil or a.namePrompt != nil or a.skyConvertOpen or a.skyImportDir.len > 0 or a.ambientEdit != nil or a.aeMapOpen
+proc modalOpen*(a: App): bool = a.setupOpen or a.settingsOpen or a.savePrompt != nil or a.namePrompt != nil or a.skyConvertOpen or a.skyImportDir.len > 0 or a.ambientEdit != nil or a.aeMapOpen or a.modelImportOpen or a.lowPolyOpen or a.splitOpen
 
 proc toggleRealtime*(a: App) =
   ## Realtime preview: Sound objects play (panels.updateRealtime) and the
@@ -1461,7 +1494,7 @@ proc showCrashReport*(a: App) =
   if report.len == 0: return
   a.crashReport = report
   a.issues.add Issue(severity: sevError, text: CrashIssue, time: epochTime(), face: -1, report: report)
-  a.say("Catwalk crashed in an earlier run. Report: " & report, true)
+  a.say("Catwalk crashed in an earlier run. Report: " & report, warning = true)
 
 proc push*(a: App, c: Cmd) =
   var c = c
@@ -3356,6 +3389,37 @@ proc addProjectTextures(a: App, names: seq[string]) =
     a.textures.sort
     a.thumbsLoaded = false
 
+proc furnitureClasses*(a: App): HashSet[string] =
+  ## Classes of the level's furniture.
+  for o in a.objects:
+    if o.tag == "FURN": result.incl o.node.xpath("OSD/Class").str.strip
+
+proc syncCredits*(a: App) =
+  ## Keeps Third-party licenses.txt (credits.nim) to the credited models in the
+  ## level, after every edit, undo, redo and project load, and says what changed.
+  if a.proj == nil or a.proj.preview: return
+  let key = (objEpoch, a.proj.dir)
+  if key == a.creditsSeen: return
+  a.creditsSeen = key
+  let r = syncLicenses(a.proj.dir, a.proj.credits, a.furnitureClasses)
+  if r.error.len > 0: a.say("Could not update " & LicensesFile & ": " & r.error, true)
+  for cls in r.added: a.say(LicensesFile & ": added the credit of " & cls)
+  for cls in r.removed:
+    a.say(LicensesFile & ": removed the credit of " & cls & ", its model is no longer in the project")
+
+proc creditedClass*(a: App, base, credit: string): string =
+  ## The furniture class for a model named base with this credit: base,
+  ## unless the level or the credits use it for a model credited otherwise
+  ## (two "scene.gltf" downloads), then base_2 and so on.
+  let present = a.furnitureClasses
+  result = base
+  var n = 2
+  while (result in present or result in a.proj.credits) and
+        a.proj.credits.getOrDefault(result).text != credit:
+    let suffix = "_" & $n
+    result = base[0 ..< min(base.len, 31 - suffix.len)] & suffix
+    inc n
+
 proc addImportedModel*(a: App, r: ImportedModel, pos: Vec3): LevelObject =
   ## A model from File > Import > Models as furniture (modelimport.nim): a new
   ## furniture object owning the model's faces, as one undo step. Nil (and a
@@ -3443,7 +3507,14 @@ proc addPreset*(a: App, p: Preset, pos: Vec3): LevelObject =
       createDir(a.proj.oniDir)
       copyFile(src, dst)
     else:
-      a.say(&"{p.label}: {f} isn't in the entity library; build it to pack the texture", true)
+      a.say(&"{p.label}: {f} isn't in the entity library; build it to pack the texture", warning = true)
+  # An imported model's credit (credits.nim) comes along to this project.
+  if p.imported.len > 0 and p.credit.len > 0:
+    let cls = o.node.xpath("OSD/Class").str.strip
+    if cls.len > 0 and cls notin a.proj.credits:
+      a.proj.credits[cls] = Credit(text: cleanCredit(p.credit), file: p.detail.split(" · ")[0])
+      try: a.proj.save()
+      except CatchableError: discard
   a.push Cmd(label: "Create " & p.label, kind: ckAdd, objs: @[o],
              indices: @[o.file.list.findChild(o.node)], geoBefore: geoBefore,
              geoAfter: if prefab != nil: a.geo.clone else: nil)

@@ -83,12 +83,14 @@ proc mcpTools*(): JsonNode =
     tool("create_object", "Creates an object and selects it; list_menu's Create entries and " &
       "status.object_types give the tags.",
       %*{"tag": {"type": "string"}, "pos": vec, "rot": vec}, @["tag", "pos"]),
-    tool("import_model", "Imports model files (OBJ, glTF .gltf/.glb, Collada .dae; Blender's exports) " &
-      "as furniture, as File > Import > Models as furniture does: meters become Oni units (x10), " &
+    tool("import_model", "Imports model files (OBJ, glTF .gltf/.glb, Collada .dae, binary FBX; Blender's " &
+      "exports) as furniture, as File > Import > Models as furniture does: meters become Oni units (x10), " &
       "the object's origin is the model's bottom center, textures fit 256x256. Runs as a job: status " &
       "is busy until it ends, then the new FURN objects are selected. pos defaults to where the " &
-      "active view looks; several files go side by side along X.",
-      %*{"paths": {"type": "array", "items": {"type": "string"}}, "pos": vec}, @["paths"]),
+      "active view looks; several files go side by side along X. credit: the models' credit, listed " &
+      "in the project's Third-party licenses.txt while they are in the level.",
+      %*{"paths": {"type": "array", "items": {"type": "string"}}, "pos": vec, "credit": {"type": "string"}},
+      @["paths"]),
     tool("set_object", "Changes an object's position, rotation (degrees), scale (furniture only: " &
       "along its own axes, scaling the geometry it owns), tint (furniture only: [r, g, b] 0-255 " &
       "on every face it owns, 255 = none), flags (furniture only: {\"NoShadow\": true, ...} sets or " &

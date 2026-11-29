@@ -27,6 +27,7 @@ type
     modelTexture*: string             ## DOOR: library image for its preview (the level's Texture1).
     imported*: string                 ## A model imported as furniture: its folder (importedmodels.nim).
     importStamp*: string              ## ...and when it was saved (a re-import gets a new preview).
+    credit*: string                   ## ...and its credit (credits.nim), "" = none.
 
 const
   ## (group, class, label, team, weapon, flags). Characters start in the level

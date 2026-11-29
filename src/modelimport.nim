@@ -1,5 +1,5 @@
 ## Models from other programs (Blender and the rest) as furniture: Wavefront
-## OBJ (+ MTL), glTF 2.0 (.gltf, .glb) and Collada (.dae) files become a FURN
+## OBJ (+ MTL), glTF 2.0 (.gltf, .glb), Collada (.dae) and binary FBX files become a FURN
 ## object owning the model's faces, as the game's own furniture is made (see
 ## library.nim: furniture is nothing but level geometry linked to its object).
 ##
@@ -20,12 +20,12 @@
 ##     file's vertex colors; Bake light relights them like any face. A
 ##     material's color with no texture becomes the face's tint on a white texture.
 
-import std/[os, strutils, tables, json, base64, math, xmlparser, xmltree, uri, sequtils]
+import std/[os, strutils, tables, json, base64, math, xmlparser, xmltree, uri, sequtils, algorithm]
 import vmath
-import geometry, collada, pictures, tga, jobs, project
+import geometry, collada, pictures, tga, jobs, project, fbx
 
 const
-  ModelFormats* = ["obj", "gltf", "glb", "dae"]
+  ModelFormats* = ["obj", "gltf", "glb", "dae", "fbx"]
   OniUnitsPerMeter* = 10'f32
   ModelTextureSide* = 256        ## Stock Oni's texture upload limit (no Arklite needed).
   WhiteTexture* = "CW_MODEL_WHITE"
@@ -48,11 +48,14 @@ type
     nrm*: seq[Vec3]              ## Empty, or a unit normal per corner.
     col*: seq[array[3, uint8]]   ## Empty, or an sRGB color per corner.
     mat*: int                    ## Into materials; -1 = none.
+    piece*: int                  ## Into Model.pieces: the file's object it belongs to.
 
   Model* = object
     polys*: seq[ModelPoly]
     materials*: seq[ModelMaterial]
     unit*: float32               ## Meters per file unit.
+    pieces*: seq[string]         ## The file's objects (OBJ o or g, glTF node, Collada node,
+                                 ## FBX Model) by name, "" = unnamed; empty = the file is one.
 
   ImportedModel* = object
     name*: string                ## The furniture's class: the file's name.
@@ -62,6 +65,7 @@ type
     size*: Vec3                  ## In world units.
     polygons*, faces*, cut*, dropped*: int  ## Source polygons; faces made; polygons cut into triangles; degenerate ones left out.
     warnings*: seq[string]
+    credit*: string              ## Its credit for Third-party licenses.txt (credits.nim), "" = none.
 
 proc isModelFile*(path: string): bool =
   let ext = path.splitFile.ext.toLowerAscii
@@ -158,6 +162,18 @@ proc readObj(path: string): Model =
   var byName: Table[string, int]
   var cur = -1
   let dir = path.parentDir
+  # Pieces: the o objects, or the g groups when there are none.
+  type Names = object
+    names: seq[string]
+    byName: Table[string, int32]
+    cur: int32
+    polyOf: seq[int32]
+  var objs, groups = Names(cur: -1)
+  proc named(n: var Names, name: string) =
+    if name notin n.byName:
+      n.byName[name] = n.names.len.int32
+      n.names.add name
+    n.cur = n.byName[name]
   proc idx(s: string, n: int): int =
     ## A 1-based (or negative, from the end) index, as 0-based; -1 = none.
     if s.len == 0: return -1
@@ -168,6 +184,9 @@ proc readObj(path: string): Model =
   for raw in lines(path):
     inc lineNo
     let line = raw.strip
+    # A bare o or g: back to the default (unnamed) one.
+    if line == "o": objs.named("")
+    elif line == "g": groups.named("")
     if line.len < 2 or line[0] == '#': continue
     let t = line.splitWhitespace
     proc need(n: int) =
@@ -203,7 +222,12 @@ proc readObj(path: string): Model =
           if ni >= 0 and nrms[ni].length > 1e-6: p.nrm.add nrms[ni].normalize
           else: withNrm = false
         if not withNrm: p.nrm.setLen 0
-        if p.pos.len >= 3: result.polys.add p
+        if p.pos.len >= 3:
+          result.polys.add p
+          objs.polyOf.add objs.cur
+          groups.polyOf.add groups.cur
+      of "o": objs.named(line[1 .. ^1].strip)
+      of "g": groups.named(line[1 .. ^1].strip)
       of "usemtl":
         let name = line[6 .. ^1].strip
         if name notin byName:
@@ -220,6 +244,16 @@ proc readObj(path: string): Model =
       else: discard
     except ValueError:
       raise newException(ValueError, "line " & $lineNo & ": can't read \"" & line & "\"")
+  let by = if objs.names.len > 0: objs elif groups.names.len > 0: groups else: Names()
+  if by.names.len > 0:
+    # In the order they have faces; faces before the first one: an unnamed piece.
+    var pieceOf: Table[int32, int]
+    for i, p in result.polys.mpairs:
+      let k = by.polyOf[i]
+      if k notin pieceOf:
+        pieceOf[k] = result.pieces.len
+        result.pieces.add(if k >= 0: by.names[k] else: "")
+      p.piece = pieceOf[k]
 
 # --- glTF 2.0 -------------------------------------------------------------------------------------
 
@@ -475,7 +509,9 @@ proc readGltf(path, work: string): Model =
           if mm.image.len == 0: mm.imageName = "?" & mm.imageName
     result.materials.add mm
 
-  proc prims(m: var Model, mesh: JsonNode, mat: M4) =
+  proc prims(m: var Model, mesh: JsonNode, mat: M4, name: string) =
+    let piece = m.pieces.len
+    m.pieces.add name
     let flip = det3(mat) < 0    # A mirrored node turns its faces around.
     for pr in mesh{"primitives"}.getElems:
       let mode = if pr.hasKey("mode"): pr["mode"].getInt else: 4
@@ -512,7 +548,7 @@ proc readGltf(path, work: string): Model =
         for i in 1 .. idx.len - 2: tris.add [idx[0], idx[i], idx[i + 1]]
       let x = mm.uvXform
       for t in tris:
-        var p = ModelPoly(mat: matIdx)
+        var p = ModelPoly(mat: matIdx, piece: piece)
         let order = if flip: [t[0], t[2], t[1]] else: t
         for v in order:
           p.pos.add mat.point(vec3(pos[v * 3], pos[v * 3 + 1], pos[v * 3 + 2]))
@@ -534,7 +570,9 @@ proc readGltf(path, work: string): Model =
     if depth > 256: raise newException(ValueError, "its node tree loops")
     let n = g.j["nodes"][ni]
     let mat = parent * nodeMatrix(n)
-    if n.hasKey("mesh"): m.prims(g.j["meshes"][n["mesh"].getInt], mat)
+    if n.hasKey("mesh"):
+      let mesh = g.j["meshes"][n["mesh"].getInt]
+      m.prims(mesh, mat, if n{"name"}.getStr.len > 0: n{"name"}.getStr else: mesh{"name"}.getStr)
     for c in n{"children"}.getElems: m.walk(c.getInt, mat)
     dec depth
 
@@ -551,7 +589,7 @@ proc readGltf(path, work: string): Model =
       if not c: roots.add i
   for r in roots: result.walk(r, M4Identity)
   if roots.len == 0:
-    for mesh in g.j{"meshes"}.getElems: result.prims(mesh, M4Identity)
+    for mesh in g.j{"meshes"}.getElems: result.prims(mesh, M4Identity, mesh{"name"}.getStr)
 
 # --- Collada --------------------------------------------------------------------------------------
 
@@ -595,6 +633,7 @@ proc readColladaModel(path: string): Model =
     of "X_UP": vec3(-v.y, v.x, v.z)
     else: v
   let scene = readDae(path)
+  result.pieces = scene.nodes
   for b in scene.batches:
     let mi = result.materials.len
     var mm = ModelMaterial(name: b.material, color: matColor.getOrDefault(b.material, White),
@@ -607,7 +646,7 @@ proc readColladaModel(path: string): Model =
         if f.len == 0: mm.imageName = "?" & mm.imageName
     result.materials.add mm
     for t in 0 ..< b.verts.len div 3:
-      var p = ModelPoly(mat: mi)
+      var p = ModelPoly(mat: mi, piece: b.verts[t * 3].node.int)
       var withNrm = true
       var anyColor = false
       for k in 0 .. 2:
@@ -621,12 +660,301 @@ proc readColladaModel(path: string): Model =
       if not anyColor: p.col.setLen 0
       result.polys.add p
 
+# --- FBX ------------------------------------------------------------------------------------------
+# Binary FBX (fbx.nim), read the way Blender's importer reads it
+# (io_scene_fbx/import_fbx.py): each Model's transform as the FBX SDK computes
+# it, the file's axes and unit from GlobalSettings, the first UV and color
+# layers, the materials' DiffuseColor and its texture.
+
+proc translate(v: array[3, float64]): M4 =
+  result = M4Identity
+  for k in 0 .. 2: result[12 + k] = v[k].float32
+
+proc scaling(v: array[3, float64]): M4 =
+  result = M4Identity
+  for k in 0 .. 2: result[k * 5] = v[k].float32
+
+proc negated(v: array[3, float64]): array[3, float64] = [-v[0], -v[1], -v[2]]
+
+proc axisTurn(axis: int, deg: float64): M4 =
+  result = M4Identity
+  let (c, s) = (cos(deg.degToRad).float32, sin(deg.degToRad).float32)
+  let (a, b) = case axis
+    of 0: (1, 2)
+    of 1: (2, 0)
+    else: (0, 1)
+  result[a * 4 + a] = c
+  result[a * 4 + b] = s
+  result[b * 4 + a] = -s
+  result[b * 4 + b] = c
+
+proc euler(deg: array[3, float64], order: int64): M4 =
+  ## FBX RotationOrder: 0 XYZ (X turns first), 1 XZY, 2 YZX, 3 YXZ, 4 ZXY,
+  ## 5 ZYX; 6 (spheric) as XYZ, like Blender.
+  let (x, y, z) = (axisTurn(0, deg[0]), axisTurn(1, deg[1]), axisTurn(2, deg[2]))
+  case order
+  of 1: y * z * x
+  of 2: x * z * y
+  of 3: z * x * y
+  of 4: y * x * z
+  of 5: x * y * z
+  else: z * y * x
+
+proc transposed3(m: M4): M4 =
+  result = m
+  for r in 0 .. 2:
+    for c in 0 .. 2: result[c * 4 + r] = m[r * 4 + c]
+
+proc fbxAxes(ps: FbxProps): M4 =
+  ## From the file's axes (CoordAxis = right, UpAxis, FrontAxis = toward the
+  ## viewer, each with a sign) to Oni's X right, Y up, Z front. A set that
+  ## isn't a right-handed frame counts as Blender's (Z up, front -Y), as
+  ## Blender's importer takes it.
+  let ax = [ps.propInt("CoordAxis", 0), ps.propInt("UpAxis", 1), ps.propInt("FrontAxis", 2)]
+  let sg = [ps.propInt("CoordAxisSign", 1), ps.propInt("UpAxisSign", 1), ps.propInt("FrontAxisSign", 1)]
+  proc build(ax, sg: array[3, int64]): M4 =
+    for row in 0 .. 2: result[ax[row].int * 4 + row] = (if sg[row] < 0: -1'f32 else: 1'f32)
+    result[15] = 1
+  var ok = true
+  for a in ax:
+    if a notin 0'i64 .. 2'i64: ok = false
+  if ok and (ax[0] == ax[1] or ax[1] == ax[2] or ax[0] == ax[2]): ok = false
+  if ok:
+    result = build(ax, sg)
+    if det3(result) > 0: return
+  result = build([0'i64, 2, 1], [1'i64, 1, -1])
+
+type
+  LayerMap = enum lmNone, lmCorner, lmVertex, lmPolygon, lmAll
+  Layer = object
+    map: LayerMap
+    index: FbxElem               ## Its index array's element, nil = direct.
+
+proc layerOf(layer: FbxElem, index: string): Layer =
+  ## How a layer maps its data onto corners: its MappingInformationType and
+  ## ReferenceInformationType (read once per mesh, not per corner).
+  if layer == nil: return
+  result.map = case layer.firstString("MappingInformationType")
+    of "ByPolygonVertex": lmCorner
+    of "ByVertice", "ByVertex": lmVertex
+    of "ByPolygon": lmPolygon
+    of "AllSame": lmAll
+    else: lmNone
+  let idx = layer.child(index)
+  if layer.firstString("ReferenceInformationType") in ["IndexToDirect", "Index"] and idx != nil and
+     idx.props.len > 0:
+    result.index = idx
+
+proc at(l: Layer, poly, corner, vert: int): int =
+  ## Which item of the layer's data a corner takes (-1: none).
+  let key = case l.map
+    of lmCorner: corner
+    of lmVertex: vert
+    of lmPolygon: poly
+    of lmAll: 0
+    of lmNone: return -1
+  if l.index == nil: return key
+  if key < 0 or key >= l.index.props[0].ints.len: return -1
+  l.index.props[0].ints[key].int
+
+proc layerNums(layer: FbxElem, data: string): seq[float64] =
+  let d = layer.child(data)
+  if d != nil and d.props.len > 0: d.props[0].nums else: @[]
+
+proc findByName(name: string, roots: seq[string]): string =
+  ## A picture that isn't where the model says: by its name (case ignored)
+  ## anywhere a few folders under roots, as Blender's image search does.
+  let want = name.replace('\\', '/').extractFilename.toLowerAscii
+  if want.len == 0: return ""
+  var seen = 0
+  for root in roots:
+    if not dirExists(root): continue
+    for f in walkDirRec(root, relative = false):
+      inc seen
+      if seen > 20000: return ""
+      if f.extractFilename.toLowerAscii == want: return f.absolutePath.normalizedPath
+  ""
+
+proc readFbx(path, work: string): Model =
+  let f = readFbxFile(path)
+  let root = f.root
+  let dir = path.parentDir
+  let settings: FbxProps = @[root.child("GlobalSettings").child("Properties70")]
+  # UnitScaleFactor: centimeters per file unit.
+  result.unit = float32(settings.propNum("UnitScaleFactor", 1) / 100)
+  if not (result.unit > 0): result.unit = 0.01
+  let axes = fbxAxes(settings)
+  # Property templates: ObjectType -> its PropertyTemplate's Properties70.
+  var templates: Table[string, FbxElem]
+  for t in root.child("Definitions").children("ObjectType"):
+    for pt in t.children("PropertyTemplate"):
+      let p = pt.child("Properties70")
+      if p != nil and t.props.len > 0: templates[t.props[0].s] = p
+  proc propsOf(e: FbxElem): FbxProps =
+    let own = e.child("Properties70")
+    if own != nil: result.add own
+    if e.id in templates: result.add templates[e.id]
+  var objects: OrderedTable[int64, FbxElem]
+  for o in root.child("Objects").elems:
+    if o.props.len >= 2: objects[o.uid] = o
+  # Connections: child -> parents, parent -> children (in the file's order).
+  type Link = tuple[other: int64, prop: string]
+  var parentsOf, childrenOf: Table[int64, seq[Link]]
+  for c in root.child("Connections").children("C"):
+    if c.props.len < 3: continue
+    let (kind, src, dst) = (c.props[0].s, c.props[1].asInt, c.props[2].asInt)
+    let prop = if kind == "OP" and c.props.len > 3: c.props[3].s else: ""
+    parentsOf.mgetOrPut(src, @[]).add (dst, prop)
+    childrenOf.mgetOrPut(dst, @[]).add (src, prop)
+  proc linked(t: Table[int64, seq[Link]], id: int64, kind: string): seq[(FbxElem, string)] =
+    for l in t.getOrDefault(id):
+      let o = objects.getOrDefault(l.other)
+      if o != nil and o.id == kind: result.add (o, l.prop)
+
+  # Materials, each once.
+  var matIndex: Table[int64, int]
+  proc material(m: var Model, e: FbxElem): int =
+    if e.uid in matIndex: return matIndex[e.uid]
+    let ps = propsOf(e)
+    var mm = ModelMaterial(name: e.nameAndClass[0], color: White, uvXform: IdentityUv)
+    let c = ps.propVec("DiffuseColor", [1.0, 1.0, 1.0])
+    for k in 0 .. 2: mm.color[k] = toSrgb(c[k].float32)
+    for (tex, prop) in childrenOf.linked(e.uid, "Texture"):
+      if prop notin ["DiffuseColor", "3dsMax|maps|texmap_diffuse"]: continue
+      var rel = tex.firstString("RelativeFilename")
+      var abs = tex.firstString("FileName")
+      var content = ""
+      for (video, _) in childrenOf.linked(tex.uid, "Video"):
+        if rel.len == 0: rel = video.firstString("RelativeFilename")
+        if abs.len == 0: abs = video.firstString("Filename")
+        let cn = video.child("Content")
+        if cn != nil and cn.props.len > 0 and cn.props[0].s.len > 0: content = cn.props[0].s
+      let named = if rel.len > 0: rel else: abs
+      mm.imageName = named.replace('\\', '/').extractFilename
+      if mm.imageName.len == 0: mm.imageName = tex.nameAndClass[0]
+      var file = ""
+      if rel.len > 0: file = findFile(rel.strip(trailing = false, chars = {'/', '\\'}), dir)
+      if file.len == 0 and abs.len > 0: file = findFile(abs, dir)
+      if file.len == 0 and content.len > 0:
+        # Embedded in the file.
+        var ext = mm.imageName.splitFile.ext.toLowerAscii
+        if ext.len == 0: ext = ".png"
+        createDir(work)
+        file = work / "fbx" & $m.materials.len & ext
+        writeFile(file, content)
+      if file.len == 0: file = findByName(named, @[dir, dir.parentDir])
+      mm.image = file
+      if file.len == 0: mm.imageName = "?" & mm.imageName
+      # The texture stands for the color (exporters keep a default there, 0.8 from Blender).
+      mm.color = White
+      break
+    result = m.materials.len
+    m.materials.add mm
+    matIndex[e.uid] = result
+
+  # Each Model's world transform (without its geometric one, which isn't inherited).
+  var worlds: Table[int64, M4]
+  var depth = 0
+  proc world(e: FbxElem): M4 =
+    if e.uid in worlds: return worlds[e.uid]
+    inc depth
+    if depth > 256: raise newException(ValueError, "its model tree loops")
+    let ps = propsOf(e)
+    let zero = [0.0, 0.0, 0.0]
+    let one = [1.0, 1.0, 1.0]
+    let active = ps.propInt("RotationActive", 0) != 0
+    let order = if active: ps.propInt("RotationOrder", 0) else: 0
+    let pre = if active: euler(ps.propVec("PreRotation", zero), 0) else: M4Identity
+    let post = if active: euler(ps.propVec("PostRotation", zero), 0) else: M4Identity
+    let rp = ps.propVec("RotationPivot", zero)
+    let sp = ps.propVec("ScalingPivot", zero)
+    let local = translate(ps.propVec("Lcl Translation", zero)) * translate(ps.propVec("RotationOffset", zero)) *
+                translate(rp) * pre * euler(ps.propVec("Lcl Rotation", zero), order) * post.transposed3 *
+                translate(rp.negated) * translate(ps.propVec("ScalingOffset", zero)) * translate(sp) *
+                scaling(ps.propVec("Lcl Scaling", one)) * translate(sp.negated)
+    var parent = axes
+    for (p, _) in parentsOf.linked(e.uid, "Model"):
+      parent = world(p)
+      break
+    dec depth
+    result = parent * local
+    worlds[e.uid] = result
+
+  for _, model in objects:
+    if model.id != "Model": continue
+    let geoms = childrenOf.linked(model.uid, "Geometry")
+    if geoms.len == 0: continue
+    let ps = propsOf(model)
+    let zero = [0.0, 0.0, 0.0]
+    let mat = world(model) * translate(ps.propVec("GeometricTranslation", zero)) *
+              euler(ps.propVec("GeometricRotation", zero), 0) * scaling(ps.propVec("GeometricScaling", [1.0, 1.0, 1.0]))
+    let flip = det3(mat) < 0
+    var mats: seq[int]
+    for (m, _) in childrenOf.linked(model.uid, "Material"): mats.add result.material(m)
+    let piece = result.pieces.len
+    result.pieces.add model.nameAndClass[0]
+    for (g, _) in geoms:
+      if g.subclass != "Mesh": continue
+      let verts = g.child("Vertices").first.nums
+      let pvi = g.child("PolygonVertexIndex").first.ints
+      let uvL = g.child("LayerElementUV")
+      let nrmL = g.child("LayerElementNormal")
+      let colL = g.child("LayerElementColor")
+      let matL = g.child("LayerElementMaterial")
+      let uvs = uvL.layerNums("UV")
+      let nrms = nrmL.layerNums("Normals")
+      let cols = colL.layerNums("Colors")
+      let (uvAt, nrmAt, colAt) = (uvL.layerOf("UVIndex"), nrmL.layerOf("NormalsIndex"), colL.layerOf("ColorIndex"))
+      let polyMats = if matL != nil: matL.child("Materials").first.ints else: @[]
+      let matAll = matL != nil and matL.firstString("MappingInformationType") == "AllSame"
+      let nv = verts.len div 3
+      var start = 0
+      var poly = 0
+      for corner in 0 ..< pvi.len:
+        if pvi[corner] >= 0: continue
+        # Corners start .. corner make one polygon; its last index is ~vertex.
+        var p = ModelPoly(mat: -1, piece: piece)
+        let local = if matAll: (if polyMats.len > 0: polyMats[0].int else: -1)
+                    elif poly < polyMats.len: polyMats[poly].int else: (if polyMats.len > 0: -1 else: 0)
+        if local >= 0 and local < mats.len: p.mat = mats[local]
+        var withNrm = nrms.len > 0
+        for k in start .. corner:
+          let v = if pvi[k] < 0: int(not pvi[k]) else: pvi[k].int
+          if v < 0 or v >= nv: raise newException(ValueError, "a face index is out of range")
+          p.pos.add mat.point(vec3(verts[v * 3].float32, verts[v * 3 + 1].float32, verts[v * 3 + 2].float32))
+          let ui = uvAt.at(poly, k, v)
+          p.uv.add(if ui >= 0 and ui * 2 + 1 < uvs.len: vec2(uvs[ui * 2].float32, 1 - uvs[ui * 2 + 1].float32)
+                   else: vec2(0, 0))
+          if withNrm:
+            let ni = nrmAt.at(poly, k, v)
+            if ni >= 0 and ni * 3 + 2 < nrms.len:
+              let n = mat.normalDir(vec3(nrms[ni * 3].float32, nrms[ni * 3 + 1].float32, nrms[ni * 3 + 2].float32))
+              if n.length > 1e-6: p.nrm.add n.normalize
+              else: withNrm = false
+            else: withNrm = false
+          if cols.len > 0:
+            let ci = colAt.at(poly, k, v)
+            p.col.add(if ci >= 0 and ci * 4 + 2 < cols.len:
+                        [toByte(cols[ci * 4].float32), toByte(cols[ci * 4 + 1].float32), toByte(cols[ci * 4 + 2].float32)]
+                      else: White)
+        if not withNrm: p.nrm.setLen 0
+        if flip:
+          p.pos.reverse
+          p.uv.reverse
+          p.nrm.reverse
+          p.col.reverse
+        if p.pos.len >= 3: result.polys.add p
+        start = corner + 1
+        inc poly
+  if result.polys.len == 0: raise newException(ValueError, "it has no meshes with faces")
+
 proc readModel*(path, work: string): Model =
   ## Any of ModelFormats; work holds the pictures a file embeds.
   case path.splitFile.ext.toLowerAscii
   of ".obj": readObj(path)
   of ".gltf", ".glb": readGltf(path, work)
   of ".dae": readColladaModel(path)
+  of ".fbx": readFbx(path, work)
   else: raise newException(ValueError, "not a model Catwalk reads (" & ModelFormats.join(", ") & ")")
 
 # --- faces ----------------------------------------------------------------------------------------
@@ -636,7 +964,7 @@ proc newell(ps: seq[Vec3]): Vec3 =
     let (a, b) = (ps[k], ps[(k + 1) mod ps.len])
     result += vec3((a.y - b.y) * (a.z + b.z), (a.z - b.z) * (a.x + b.x), (a.x - b.x) * (a.y + b.y))
 
-proc flatConvex(ps: seq[Vec3]): bool =
+proc flatConvex*(ps: seq[Vec3]): bool =
   ## Oni can take the polygon whole: flat, convex, no corner on top of another
   ## (geometry.faceProblems' tests, with a tighter flatness).
   let nl = newell(ps)
@@ -658,7 +986,7 @@ proc goodTriangle(a, b, c: Vec3): bool =
   (b - a).length >= 1e-3 and (c - b).length >= 1e-3 and (a - c).length >= 1e-3 and
     cross(b - a, c - a).length >= 1e-3
 
-proc triangulate(ps: seq[Vec3]): seq[array[3, int]] =
+proc triangulate*(ps: seq[Vec3]): seq[array[3, int]] =
   ## Ear clipping in the polygon's plane (Newell normal); a quad is cut along
   ## its shorter diagonal. Falls back to a fan for polygons it can't clip.
   let n = ps.len
@@ -833,10 +1161,11 @@ proc saveTexture(p: Project, base: string, img: TgaImage, work: string, made: va
   name
 
 proc importModelsJob*(c: Config, p: Project, files: seq[string],
-                      onDone: proc(models: seq[ImportedModel])): Job =
+                      onDone: proc(models: seq[ImportedModel]), names: seq[string] = @[]): Job =
   ## Reads the model files and makes their furniture: textures go into
   ## env/images (CW_<picture name>, at most ModelTextureSide), and onDone
-  ## gets the geometry to place.
+  ## gets the geometry to place. names: the furniture classes (default: the
+  ## files' names, className).
   let work = p.buildDir / "import" / "models"
   type Picture = object
     file, name: string
@@ -916,7 +1245,7 @@ proc importModelsJob*(c: Config, p: Project, files: seq[string],
         # Faces with no material: white.
         tex.add WhiteTexture
         tint.add White
-        var r = toFurniture(m, tex, tint, className(files[i]), files[i])
+        var r = toFurniture(m, tex, tint, if i < names.len: names[i] else: className(files[i]), files[i])
         if WhiteTexture in r.textures: white = true
         r.warnings = st.warnings[i]
         st.results.add r
