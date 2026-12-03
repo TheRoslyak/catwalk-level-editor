@@ -14,7 +14,7 @@ import ambients, credits
 
 const
   GridSizes* = [0.125'f32, 0.25, 0.5, 1, 2, 4, 8, 16, 32, 64, 128, 256]
-  GridKeyBase* = 3                  ## GridSizes index that number key 2 selects (grid 1); keys 2–9 = grid 1–128.
+  GridKeyBase* = 3                  ## GridSizes index that number key 2 selects (grid 1); keys 2вЂ“9 = grid 1вЂ“128.
   GridHalfIndex* = GridKeyBase - 1  ## Grid 0.5, selected by key 1.
   MinFlySpeed* = 1'f32
   MaxFlySpeed* = 20000'f32
@@ -434,7 +434,7 @@ type
     grab*: seq[int]                 ## Edge: the face outline's edges it moves (two from a corner)...
     corner*: int                    ## ...the corner grabbed, or -1...
     outA*: array[4, float]          ## ...and the outline drawn over the still texture:
-    outB*: array[2, float]          ## p' = outA·p + outB (face coordinates).
+    outB*: array[2, float]          ## p' = outAВ·p + outB (face coordinates).
     changed*: bool
 
   UvView* = object
@@ -578,7 +578,8 @@ type
     particleLoop*: bool                  ## The panel's Loop.
     particleScriptTags*: HashSet[string] ## Tags the trigger volumes' scripts start (trgvStartedTags): they get Start.
     particleAutoBuild*: bool        ## Level 0's particles were extracted for it.
-    particleLevelJob*: string       ## The oni folder whose decal textures were looked for.
+    particleTextureAttempts*: HashSet[string]
+    startupParticleTags: HashSet[string]
     dupFlashAt*: float              ## When Ctrl+D last duplicated in place: the selection's lines flash white.
     spotMarks*: seq[Vec3]           ## Places with no object of their own the views were sent to (a level particle a
     spotMarksAt*: float             ## script names): marked in the views for SpotMarkTime seconds from then.
@@ -736,6 +737,11 @@ type
                                     ## automatically off: automatic bakes leave it out).
     texturesChanged*: int           ## Counts textures read again from disk: their colors bounce.
     albedos*: Table[string, (Time, int64, Vec3)]  ## Texture file -> its stamp and average color.
+    bakedSources: seq[Light]
+    bakedGeometryVersion: int
+    bakedAmbient: Vec3
+    bakedSoftness: float32
+    bakedWithBounce: bool
     bakeAt*, bakeTook*: float       ## When the last automatic bake ran, and how long it took.
     groups*: seq[Group]
     groupsRecorded*: seq[Group]     ## Groups as of the last undo step.
@@ -1014,7 +1020,7 @@ proc particleSource(a: App, o: LevelObject, nth: int): ParticleSource =
     except ValueError: discard
   # The game compares tags exactly (strcmp in EPrTagHash_Retrieve).
   let tag = o.node.xpath("OSD/Tag").str.strip
-  let started = tag == AutoStartTag or tag in a.particleScriptTags
+  let started = tag == AutoStartTag or tag in a.particleScriptTags or tag in a.startupParticleTags
   let m = objectMatrix(vec3(0, 0, 0), o.rot)
   ParticleSource(id: (o.id, nth), cls: cls, pos: o.pos, flags: flags, decalScale: decal,
     started: started,
@@ -2047,10 +2053,10 @@ proc loadSkyPreview*(a: App, path: string, maxW, maxH: float32, key = "") =
   except CatchableError: discard
 
 proc texSizeText*(a: App, name: string): string =
-  ## "256×128", or "" when the texture's size isn't known.
+  ## "256Г—128", or "" when the texture's size isn't known.
   if name notin a.texSizes: return ""
   let (w, h) = a.texSizes[name]
-  $w & "×" & $h
+  $w & "Г—" & $h
 
 include dock
 
@@ -2112,6 +2118,7 @@ proc loadLayout*(a: App) =
         if $p == n.getStr: parts.incl p
     if parts != {}: a.previewParts = parts
   a.showGizmos = j{"gizmos"}.getBool(a.showGizmos)
+  a.snap = j{"snapToGrid"}.getBool(a.snap)
   a.uvLock = j{"uvLock"}.getBool(a.uvLock)
   a.shapeGroup = j{"groupShapes"}.getBool(a.shapeGroup)
   a.gizmoLocal = j{"gizmoLocal"}.getBool(a.gizmoLocal)
@@ -2162,6 +2169,7 @@ proc saveLayout*(a: App) =
       "soundGroupsOpen": a.soundOpen.toSeq.mapIt($it), "soundUsedOnly": a.soundUsedOnly,
       "flySpeed": a.flySpeed, "renderMode": $a.opts.mode,
       "realtimePreview": a.previewParts.toSeq.mapIt($it),
+      "snapToGrid": a.snap,
       "gizmos": a.showGizmos, "gizmosHidden": a.gizmoHidden.toSeq.sorted,
       "uvLock": a.uvLock, "groupShapes": a.shapeGroup, "gizmoLocal": a.gizmoLocal, "multisurfaceSnap": a.multiSnap, "uvViewHeight": a.uvView.height, "uvGrid": a.uvView.grid,
       "editorOnly": a.showEditorOnly, "editorOnlyParts": a.editorOnlyParts.toSeq.mapIt($it),
@@ -2233,7 +2241,7 @@ proc spotAngles*(o: LevelObject): (float32, float32) =
 
 proc lightAnim*(o: LevelObject): CornerAnim =
   ## A light object's OSD/Animation, as a corner's animation would have it
-  ## (color 0–255, before Intensity).
+  ## (color 0вЂ“255, before Intensity).
   proc num(path: string, default: float): float32 =
     try: parseFloat(o.node.xpath("OSD/Animation/" & path).str.strip).float32
     except ValueError: default.float32
@@ -2291,7 +2299,7 @@ proc setLightAnim*(o: LevelObject, m: CornerAnim) =
   o.file.dirty = true
 
 proc light*(o: LevelObject): Light =
-  ## A light object's light: Color (0–255 each) times Intensity; a point or
+  ## A light object's light: Color (0вЂ“255 each) times Intensity; a point or
   ## spot light's reaches out to Radius, a spot's and a directional light's go
   ## along lightDir. Its Animation goes toward Animation/Color times Intensity.
   proc num(path: string, default: float): float =
@@ -2400,6 +2408,13 @@ proc bounce(a: App, on: bool): Bounce =
       c = vec3(y, y, y)
     result.albedo[fi] = c
 
+proc rememberBake(a: App, sources: seq[Light], withBounce: bool) =
+  a.bakedWithBounce = withBounce
+  a.bakedSources = sources
+  a.bakedGeometryVersion = int(a.geo.version)
+  a.bakedAmbient = a.ambientColor
+  a.bakedSoftness = a.proj.softShadows
+
 proc bakeLights*(a: App) =
   ## Bake light: replaces every visible face corner's color with the ambient
   ## color plus the lights' light and the light bouncing off the faces, as one
@@ -2411,6 +2426,7 @@ proc bakeLights*(a: App) =
   let t0 = epochTime()
   let lights = a.lights
   let n = a.geo.bakeLighting(lights, a.ambientColor, a.proj.softShadows.float32, a.bounce(true))
+  a.rememberBake(lights, a.proj.bounces > 0)
   if n > 0: a.push geoCmd("Bake lighting", before, a.geo)
   a.bakeKey = a.lightingKey
   a.bounceKey = a.bakeKey
@@ -2429,12 +2445,27 @@ proc autoBake*(a: App) =
   ## light automatically is on). No undo step: the lighting follows the edit
   ## that changed it. On big levels it waits as long as the last bake took.
   if a.proj == nil or a.geo == nil or not a.proj.autoBake: return
+  if a.drag.kind in {dkMove, dkGizmo, dkRotate, dkLook} and a.drag.objs.len > 0 and
+      a.drag.objs.allIt(it.tag in LightTags): return
   let key = a.lightingKey
   let withBounce = a.proj.autoBounce
   if key == a.bakeKey and not (withBounce and a.indirectStale): return
   if a.bakeWaits: return
   let t0 = epochTime()
-  discard a.geo.bakeLighting(a.lights, a.ambientColor, a.proj.softShadows.float32, a.bounce(withBounce))
+  let sources = a.lights
+  var affected: seq[Light]
+  if a.proj.bounces == 0 and not a.bakedWithBounce and
+      int(a.geo.version) == a.bakedGeometryVersion and a.ambientColor == a.bakedAmbient and
+      a.proj.softShadows == a.bakedSoftness and sources.len == a.bakedSources.len:
+    for i, light in sources:
+      if light != a.bakedSources[i]:
+        if light.kind == lkDirectional or a.bakedSources[i].kind == lkDirectional:
+          affected.setLen(0)
+          break
+        affected.add a.bakedSources[i]
+        affected.add light
+  discard a.geo.bakeLighting(sources, a.ambientColor, a.proj.softShadows.float32, a.bounce(withBounce), affected)
+  a.rememberBake(sources, withBounce and a.proj.bounces > 0)
   a.bakeAt = epochTime()
   a.bakeTook = a.bakeAt - t0
   a.bakeKey = a.lightingKey
@@ -2469,6 +2500,9 @@ proc loadProject*(a: App, p: Project) =
   inc objEpoch
   a.rend.clearAll()
   a.proj = p
+  a.startupParticleTags = p.startupParticleTags
+  a.particleTextureAttempts.clear()
+  a.particleSim = nil
   openSoundsDir = p.soundsDir
   setProjectAmbients(loadAmbients(p.ambientsPath))
   if not p.preview: a.cfg.noteOpened(p.dir)
@@ -2549,6 +2583,7 @@ proc loadProject*(a: App, p: Project) =
   a.savePointList = p.savePoints
   a.bakeKey = a.lightingKey   # geometry.json was saved baked
   a.bounceKey = a.bakeKey
+  if a.geo != nil: a.rememberBake(a.lights, a.proj.bounces > 0)
   a.frameAll()
   if not p.preview: a.restoreCamera()
   if p.preview:
@@ -2595,7 +2630,9 @@ proc saveProject*(a: App) =
     a.proj.geometryEdited = true
     inc n
   a.saveGroups(a.proj.dir)
-  n += a.scripts.saveAll
+  let scriptsSaved = a.scripts.saveAll
+  n += scriptsSaved
+  if scriptsSaved > 0: a.startupParticleTags = a.proj.startupParticleTags
   a.proj.save()
   a.cleanAt = a.undoStack.len
   a.say(if n > 0: &"Saved ({n} file(s))" else: "Nothing to save")
@@ -3512,7 +3549,7 @@ proc addPreset*(a: App, p: Preset, pos: Vec3): LevelObject =
   if p.imported.len > 0 and p.credit.len > 0:
     let cls = o.node.xpath("OSD/Class").str.strip
     if cls.len > 0 and cls notin a.proj.credits:
-      a.proj.credits[cls] = Credit(text: cleanCredit(p.credit), file: p.detail.split(" · ")[0])
+      a.proj.credits[cls] = Credit(text: cleanCredit(p.credit), file: p.detail.split(" В· ")[0])
       try: a.proj.save()
       except CatchableError: discard
   a.push Cmd(label: "Create " & p.label, kind: ckAdd, objs: @[o],

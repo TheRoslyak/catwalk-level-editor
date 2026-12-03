@@ -66,6 +66,7 @@ type
     verts*: seq[int32]               ## Indices into Geometry.points, in order.
     uvs*: seq[Vec2]
     colors*: seq[array[4, uint8]]
+    lightOffsets*: seq[tuple[vertex: int32, rgb: array[3, int16]]] ## Imported indirect lighting relative to the project's ambient.
     anims*: seq[CornerAnim]          ## Empty, or per corner (may be shorter than verts: animAt).
     lightAnims*: seq[LightLayer]     ## Baked from animated lights (lighting.nim), any number per corner.
     texture*: string                 ## Name without the TXMP prefix, e.g. WH_INTWALL.
@@ -680,6 +681,10 @@ proc save*(g: Geometry, path: string) =
       col.add %((c[0].int shl 16) or (c[1].int shl 8) or c[2].int)
     var fj = %*{"v": vs, "uv": uv, "c": col, "t": texIndex[f.texture], "f": f.flags.int,
                 "s": f.scriptId, "o": f.objectId, "p": f.piece}
+    if f.lightOffsets.len > 0:
+      var offsets = newJArray()
+      for entry in f.lightOffsets: offsets.add %*[entry.vertex, entry.rgb[0], entry.rgb[1], entry.rgb[2]]
+      fj["lightOffsets"] = offsets
     if f.tinted:
       let t = f.tint
       fj["ti"] = %((t[0].int shl 16) or (t[1].int shl 8) or t[2].int)
@@ -771,6 +776,11 @@ proc loadGeometry*(path: string): Geometry =
                             emitColor: [uint8((c shr 16) and 255), uint8((c shr 8) and 255), uint8(c and 255)],
                             emitRadius: max(e[3].getFloat, 0).float32)
     for v in fj["v"].getElems: f.verts.add v.getInt.int32
+    for offset in fj{"lightOffsets"}.getElems:
+      let e = offset.getElems
+      if e.len == 4:
+        f.lightOffsets.add (e[0].getInt.int32, [clamp(e[1].getInt,-32768,32767).int16,
+          clamp(e[2].getInt,-32768,32767).int16, clamp(e[3].getInt,-32768,32767).int16])
     let uv = fj["uv"].getElems
     var k = 0
     while k + 1 < uv.len:

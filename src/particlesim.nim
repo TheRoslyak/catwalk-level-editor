@@ -49,7 +49,7 @@ import vmath
 import geometry, lighting, render, jobs, project, collada
 
 const
-  ParticleCacheVersion = "2"   ## 2: geometry particles' models.
+  ParticleCacheVersion = "3"   ## Includes initial Update action masks from the packed classes.
   TickTime = 1'f32 / 60
   Gravity = 98'f32               ## Apply Gravity's "normal gravity" (0x52a054), units/s².
   MaxParticles = 20_000
@@ -82,6 +82,21 @@ proc texturesOf(dir, prefix: string, geometry = false): HashSet[string] =
     let x = readFile(f)
     let t = x.tagValue("TexGeom")
     if t.len > 0 and (x.tagValue("DisplayType") == "Geometry") == geometry: result.incl t
+
+proc packedActionMask(path: string): uint32 =
+  ## OniSplit omits the initial disabled-action mask from its XML. Fetch it
+  ## from the single-instance Windows BINA file produced by -export:BINA.
+  let data = readFile(path)
+  proc word(i: int): uint32 =
+    for k in 0 .. 3: result = result or (uint32(ord(data[i+k])) shl (k*8))
+  if data.len < 64 or data[8 .. 11] != "23RV": return
+  let body = int(word(32))
+  if body < 0 or body > data.len-16: return
+  let raw = int64(word(48)) + int64(word(body+12))
+  if raw < 0 or raw > data.len-24: return
+  let i = int(raw)
+  if data[i .. i+3] != "3RAP" or (word(i+8) shr 16) != 18: return
+  result = word(i+20)
 
 proc particleCacheJob*(c: Config, logPath: string): Job =
   let
@@ -119,7 +134,12 @@ proc particleCacheJob*(c: Config, logPath: string): Job =
         if dirExists(d): removeDir(d)
         createDir(d)
       for f in walkFiles(xml / "BINA3RAP*.xml"):
-        moveFile(f, classes / f.extractFilename["BINA3RAP".len .. ^1].toLowerAscii)
+        let dest = classes / f.extractFilename["BINA3RAP".len .. ^1].toLowerAscii
+        let bina = typeDir(oni, "BINA") / (f.splitFile.name & ".oni")
+        if fileExists(bina):
+          let mask = packedActionMask(bina)
+          if mask != 0: writeFile(dest.changeFileExt("mask"), $mask)
+        moveFile(f, dest)
       for f in walkFiles(txml / "*"): moveFile(f, textures / f.extractFilename)
       for f in walkFiles(dae / "*.dae"): moveFile(f, models / f.extractFilename)
       if dirExists(dae / "images"): moveDir(dae / "images", models / "images")
@@ -225,6 +245,8 @@ type
     varInit: seq[Value]
     events: array[16, seq[Action]]
     actionCount: int
+    initialMask: uint32
+    hasTexIndex, hasTexTime: bool
     emitters: seq[Emitter]
 
   PMesh = ref object
@@ -234,7 +256,7 @@ type
   TexInfo = object
     frames: seq[string]          ## TGA paths.
     speed: int                   ## Ticks per frame.
-    additive, pingPong, randomOrder, localTime, dontAnimate: bool
+    additive, pingPong, randomOrder, randomStart, dontAnimate: bool
 
 const EventNames = ["Update", "Pulse", "Start", "Stop", "BackgroundFxStart", "BackgroundFxStop",
                     "HitWall", "HitCharacter", "Lifetime", "Explode", "BrokenLink", "Create",
@@ -434,6 +456,8 @@ proc parseClassXml(xml: string): PClass =
   cls.sky = o.text("DrawAsSky").isTrue
   cls.lockToLink = o.text("LockPositionToLink").isTrue
   let pr = n.sub("Properties")
+  cls.hasTexIndex = pr.text("HasTextureStartTick").isTrue
+  cls.hasTexTime = pr.text("HasTextureTick").isTrue
   cls.hasVelocity = pr.text("HasVelocity").isTrue
   cls.hasOrientation = pr.text("HasOrientation").isTrue
   cls.hasOffset = pr.text("HasPositionOffset").isTrue
@@ -505,7 +529,7 @@ proc parseTexture(path: string): TexInfo =
   result.additive = "AdditiveBlend" in flags
   result.pingPong = "AnimPingPong" in flags
   result.randomOrder = "AnimRandom" in flags
-  result.localTime = "AnimUseLocalTime" in flags
+  result.randomStart = "AnimUseLocalTime" in flags
   result.dontAnimate = "AnimDontAnimate" in flags or "AnimIgnoreGlobalTime" in flags
   result.speed = max(1, (try: parseInt(t.text("Speed")) except ValueError: 1))
   for c in t:
@@ -551,6 +575,7 @@ type
     ems: seq[EmState]
     link: Particle
     age, texTick: float32
+    texIndex: int
     decalScale: Vec2
     hit: bool
     hitPos, hitNrm: Vec3
@@ -563,6 +588,7 @@ type
     edited: Table[string, string]      ## The project's edited classes, by lowercase name: their XML.
     missingClasses*: HashSet[string]
     textures: Table[string, TexInfo]
+    visibleSources*: Table[SourceId, Vec3]  ## Most recent visible sprite position for each source.
     missingTextures*: HashSet[string]  ## Not in level 0: looked for in the level (levelTextureDir).
     levelTextures*: string             ## That folder ("" = none).
     parts: seq[Particle]
@@ -594,7 +620,10 @@ proc classOf(s: ParticleSim, name: string): PClass =
   let f = originalParticlePath(key)
   try:
     if key in s.edited: cls = parseClassXml(s.edited[key])
-    elif fileExists(f): cls = parseClass(f)
+    elif fileExists(f):
+      cls = parseClass(f)
+      let mask = f.changeFileExt("mask")
+      if cls != nil and fileExists(mask): cls.initialMask = parseUInt(readFile(mask).strip).uint32
   except CatchableError: cls = nil
   if cls == nil: s.missingClasses.incl key
   s.classes[key] = cls
@@ -705,6 +734,9 @@ proc create(s: ParticleSim, cls: PClass, pos: Vec3, ax: array[3, Vec3]): Particl
   s.initVars(result)
   result.life = max(0'f32, s.f(cls.lifetime, result))
   result.disabled = newSeq[bool](cls.actionCount)
+  for i in 0 ..< min(32, cls.actionCount):
+    result.disabled[i] = (cls.initialMask and (1'u32 shl i)) != 0
+  if cls.hasTexIndex: result.texIndex = s.rng.rand(65535)
   result.ems = newSeq[EmState](cls.emitters.len)
   for i, e in cls.emitters:
     result.ems[i] = EmState(on: e.initiallyOn, fresh: true)
@@ -1288,9 +1320,10 @@ proc step*(s: ParticleSim, dt: float, g: Geometry, now: float) =
 
 proc frameOf(s: ParticleSim, t: TexInfo, p: Particle): string =
   let n = t.frames.len
-  if n == 1 or t.dontAnimate: return t.frames[0]
-  let ticks = if t.localTime: p.texTick else: s.time * 60
-  var i = int(ticks) div t.speed
+  if n == 1: return t.frames[0]
+  var ticks = if t.dontAnimate: 0 elif p.cls.hasTexTime: int(p.texTick) else: int(s.time * 60)
+  if t.randomStart: ticks += p.texIndex
+  var i = max(0, ticks) div t.speed
   if t.randomOrder: i = int(hash(i + cast[int](p) shr 4) and 0x7fffffff)
   if t.pingPong and n > 2:
     i = i mod (2 * n - 2)
@@ -1321,6 +1354,7 @@ proc snapDecal(s: ParticleSim, p: Particle) =
 proc sprites*(s: ParticleSim, camPos: Vec3): seq[SpriteInst] =
   ## What to draw this frame. Lens flares behind level geometry (seen from
   ## camPos) are left out.
+  s.visibleSources.clear()
   for p in s.parts:
     let cls = p.cls
     if cls.display == dkDecal and not p.snapped: s.snapDecal(p)
@@ -1360,6 +1394,7 @@ proc sprites*(s: ParticleSim, camPos: Vec3): seq[SpriteInst] =
     if cls.display == dkDecal:
       sx *= p.decalScale.x
       sy *= p.decalScale.y
+    s.visibleSources[p.source] = pos
     result.add SpriteInst(
       pos: pos, mode: ord(cls.display), ax: [p.ax[0], heading, p.ax[2]], perp: perp,
       scale: sx, yscale: sy, rot: s.f(cls.rotation, p),

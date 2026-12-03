@@ -78,6 +78,8 @@ proc status(a: App): JsonNode =
     result["loading"] = newJArray()
     for l in a.loads: result["loading"].add %l.loadState
   if a.proj == nil: return
+  if a.particleSim != nil:
+    result["particle_preview"] = %*{"sprites": a.rend.sprites.len, "sources": a.particleSim.visibleSources.keys.toSeq.mapIt([it.id, it.nth]), "missing_textures": a.particleSim.missingTextures.toSeq}
   let p = a.proj
   result["project"] = %*{"dir": p.dir, "title": p.title, "env": p.envName, "level": p.levelNumber,
                          "sky": p.sky, "music": p.music, "scratch": p.scratch}

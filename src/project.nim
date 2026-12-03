@@ -1785,6 +1785,29 @@ proc mainBody(s: string): (int, int) =
     inc i
   (open + 1, s.len)
 
+proc startupParticleTags*(p: Project): HashSet[string] =
+  ## Immediate particle events in main's straight-line startup sequence.
+  ## Leave timed or conditional effects to the particle panel's Play control.
+  for file in walkFiles(p.dir / "IGMD" / p.envName / "*.bsl"):
+    var script: string
+    try: script = readFile(file)
+    except IOError: continue
+    let (a, b) = mainBody(script)
+    if a < 0: continue
+    for line in script[a ..< b].splitLines:
+      for statement in line.split('#', 1)[0].split(';'):
+        let words = statement.strip.splitWhitespace
+        if words.len == 0: continue
+        if words[0] in ["if", "while", "sleep", "return", "iterate"] or '{' in statement: return
+        if words[0] != "particle": continue
+        if words.len == 3 or (words.len == 4 and words[2] == "do"):
+          let tag = words[1].strip(chars = {'"'})
+          case words[^1]
+          of "start": result.incl tag
+          of "stop", "kill": result.excl tag
+          else: discard
+    return
+
 proc fogText(v: float32): string =
   result = formatFloat(v.float, ffDecimal, 4)
   result.trimZeros()

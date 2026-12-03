@@ -2342,16 +2342,17 @@ proc updateParticles*(a: App) =
   a.rend.particleTris = a.particleSim.triangles(camPos)
   # Decal textures are the level's own: extracted from the project, once.
   let sim = a.particleSim
-  if sim.missingTextures.len > 0 and not a.busy and a.particleLevelJob != a.proj.oniDir:
-    a.particleLevelJob = a.proj.oniDir
+  if sim.missingTextures.len > 0 and not a.busy:
     var names: seq[string]
     for n in sim.missingTextures:
+      if n in a.particleTextureAttempts: continue
+      a.particleTextureAttempts.incl n
       if fileExists(a.proj.oniDir / "TXMP" & n & ".oni"): names.add n
     if names.len > 0:
       let oniDir = a.proj.oniDir
       try:
         a.startJob(levelTextureJob(a.cfg, oniDir, names, particleDir() / "level.log"), proc() =
-          if a.particleSim != nil:
+          if a.particleSim != nil and a.proj != nil and a.proj.oniDir == oniDir:
             a.particleSim.levelTextures = levelTextureDir(oniDir)
             a.particleSim.forgetMissingTextures())
       except CatchableError as e: a.say(e.msg, true)

@@ -1310,8 +1310,23 @@ proc buildOverlays*(a: App) =
   if fresh or stamp != objLookStamp:
     objLooks.clear()
     objLookStamp = stamp
+  var partNth: Table[int, int]
   for o in a.objects:
     if not a.visible(o): continue
+    if o.tag == "PART" and a.particleSim != nil:
+      partNth.mgetOrPut(o.id, -1).inc
+      let source = (o.id, partNth[o.id])
+      if source in a.particleSim.visibleSources:
+        if a.entityGizmo(o):
+          let k = o.corners
+          if o.selected:
+            let color = sel(rgba(255, 140, 50))
+            r.overlayLines.wireBox(k, color)
+            r.overlayLines.line(o.pos, a.particleSim.visibleSources[source], color)
+          else:
+            r.lines.wireBox(k, rgba(255, 110, 255))
+            r.tris.solidBox(k, rgba(255, 110, 255, 65))
+        continue
     let ol = a.objLook(o)
     let l = ol.look
     let k = o.lookCorners(ol)
@@ -2196,6 +2211,14 @@ proc dragDelta(a: App, mouse: Vec2, shift: bool): Vec3 =
       n = if n.length > 1e-3: n.normalize else: vec3(0, 0, 1)
       let (ok, p) = r.planeHit(d.startWorld, n)
       if ok: result = vec3(0, p.y - d.startWorld.y, 0)
+    elif d.kind == dkMove and d.objs.len > 0 and d.objs.allIt(it.tag in LightTags) and
+        d.startPoints.len == 0:
+      # Dragging the body of a light follows the cursor at the depth where it
+      # was picked. Axis and plane handles still constrain the move explicitly.
+      let n = cam.forward
+      let (hit, p) = r.planeHit(d.startWorld, n)
+      let (started, q) = a.viewRay(d.view, d.startMouse).planeHit(d.startWorld, n)
+      if hit and started: result = p - q
     else:
       let (ok, p) = r.planeHit(d.startWorld, vec3(0, 1, 0))
       if ok: result = vec3(p.x - d.startWorld.x, 0, p.z - d.startWorld.z)
@@ -2348,7 +2371,8 @@ proc startGeometryDrag(a: App, kind: DragKind, vi: int, mouse: Vec2, world: Vec3
     a.drag.objs.add o
     a.drag.startPose.add (o.pos, o.rot)
   a.drag.objBefore = snapshotObjects(a.drag.objs)
-  if a.geo != nil:
+  if a.geo != nil and (points.len > 0 or a.drag.objs.len == 0 or
+      not a.drag.objs.allIt(it.tag in LightTags)):
     a.drag.geoBefore = a.geo.clone
     for v in points: a.drag.startPoints[v] = a.geo.points[v]
     if kind in {dkMove, dkRotate, dkScale}:
@@ -2376,8 +2400,9 @@ proc beginObjScale(a: App, vi: int, mouse: Vec2, handle: string) =
 
 proc beginMove(a: App, vi: int, mouse: Vec2, world: Vec3) =
   var points: HashSet[int32]
-  let geoBefore = if a.geo != nil: a.geo.clone else: nil
+  var geoBefore: Geometry
   if a.geo != nil and (a.selPieces.len > 0 or a.selFaces.len > 0):
+    geoBefore = a.geo.clone
     let faces = a.selectedFaceSet
     a.geo.detachPoints(faces)
     points = a.geo.pointsOf(faces)
@@ -2464,9 +2489,9 @@ proc finishDrag(a: App, label: string) =
         a.undoStack[^1].hasGroups = true
         a.undoStack[^1].grpAfter = move.grpAfter
       a.undoStack[^1].label = "Duplicate"
-  elif d.geoBefore != nil and a.geo != nil:
+  else:
     # Nothing moved: drop the point detaching done at the start.
-    a.restoreGeometry(d.geoBefore)
+    if d.geoBefore != nil and a.geo != nil: a.restoreGeometry(d.geoBefore)
     if d.dup: a.undo()
   a.drag = Drag(kind: dkNone, face: -1, piece: -1)
 

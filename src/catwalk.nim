@@ -316,6 +316,8 @@ proc main() =
     return
   moveOldDataDir()   # Before the session log opens in the logs folder.
   initLog(AppVersion, args)
+  let previewFx = "--preview-fx" in args
+  args.keepItIf(it != "--preview-fx")
   let forceMcp = "--mcp-server" in args
   args.keepItIf(it != "--mcp-server")
   let a = App(cfg: loadConfig(), mcpForced: forceMcp, gridIndex: GridKeyBase + 3, snap: true, multiSnap: true, showGrid: true,
@@ -379,6 +381,9 @@ proc main() =
   # First run (or no AE folder chosen yet): ask where Oni is.
   if a.cfg.aeDir.len == 0: a.openSetup(newImage(parseSvg(IconSvg, 128, 128)))
   if args.len > 0: a.openProjectDir(args[0].absolutePath)
+  if previewFx:
+    a.previewParts.incl ppParticles
+    if not a.realtime: a.toggleRealtime()
   a.applyMcp()
 
   a.window.onFrame = proc() =

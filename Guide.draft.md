@@ -176,6 +176,8 @@ the start (even one that waits for a script, with or without Realtime preview), 
 emission, and loops it. With Realtime preview's particles on, the views show each class
 edit as you make it, and particles that a trigger volume's Entry or Inside script starts
 (such as level 19's snow) run as if the player had walked in.
+The preview also follows tagged particle start and stop commands at the start of
+the level's main function. A playing effect keeps a selectable marker at its emitter.
 
 ### Entity Browser
 
@@ -508,10 +510,15 @@ in Properties (nothing selected):
 - **Soft shadows:** how many units around a corner it takes its light from. Shadows get
   soft edges, which corners can show, where hard ones come out in steps. 0 = hard; baking
   gets slower.
-- **Bake automatically:** on, every change to a light (moving, rotating, enabling), the
-  ambient color or the geometry rebakes at once (big levels rebake a few times a second
-  while you drag). Off, the lighting changes only when you press **Bake light**, which is
-  one undo step.
+- **Bake automatically:** light, ambient color and geometry changes update the lighting.
+  When you drag a light in the viewport, the marker follows the pointer and the bake
+  runs after release. For a point or spot light with indirect lighting off, the editor
+  can update the area around its old and new positions. With automatic baking off,
+  press **Bake light** to update the lighting in one undo step.
+
+In the 3D view, drag a selected light by its center to move it at the depth where
+you picked it. Drag an axis arrow to constrain the move. For fine positioning,
+turn off **View > Grid > Snap to grid**. Catwalk remembers this setting.
 
 A bake replaces the vertex colors of every visible face, including an original level's
 own lighting. Lights are Catwalk's own: they're kept in the project's `lights.xml` and are
