@@ -9,6 +9,7 @@ import crashlog
 import collada, levelobjects, project, jobs, camera, render, geometry, geomops, objtemplates, tga,
   presets, library, fieldchoices, lighting, files, scriptedit, particlesim, modelimport,
   importedmodels
+from classes import ParticlePrefix
 from music import setMusicVolume, setProjectAmbients
 import ambients, credits
 
@@ -580,6 +581,9 @@ type
     particleAutoBuild*: bool        ## Level 0's particles were extracted for it.
     particleTextureAttempts*: HashSet[string]
     startupParticleTags: HashSet[string]
+    previewDormant*: bool
+    envParticles*: seq[EnvParticle]
+    placedEvents: Table[string, set[PreviewEvent]]
     dupFlashAt*: float              ## When Ctrl+D last duplicated in place: the selection's lines flash white.
     spotMarks*: seq[Vec3]           ## Places with no object of their own the views were sent to (a level particle a
     spotMarksAt*: float             ## script names): marked in the views for SpotMarkTime seconds from then.
@@ -723,6 +727,8 @@ type
     classMarkStamp*: (int, int, int)
     classTrail*: seq[string]        ## Classes page: the open particle class's ancestors, outermost first.
     level0Spawns*: Table[string, seq[string]]  ## What level 0's particle classes spawn (read once).
+    soundBadgeCache: Table[string, seq[string]]
+    soundBadgeStamp: (int, int, int)
     classParentMap*: Table[string, seq[string]]  ## Every particle class's parents as of classParentStamp.
     classParentStamp*: (int, int, int)
     classText*: Table[string, string]
@@ -901,11 +907,14 @@ proc toggleRealtime*(a: App) =
   a.realtime = not a.realtime
   a.realtimeStart = epochTime()
 
+proc soundEffectsOn*(a: App): bool =
+  a.realtime and ppSounds in a.previewParts
+
 proc togglePreviewPart*(a: App, p: PreviewPart) =
-  ## Turns one of Realtime preview's parts on or off. Turning off the last one
-  ## ends the preview and leaves Animated lighting on.
+  ## Muting the sound-only preview keeps it running so unmuting restores the
+  ## same mix. For other last layers the editor falls back to animated lighting.
   if p in a.previewParts: a.previewParts.excl p else: a.previewParts.incl p
-  if a.previewParts == {}:
+  if a.previewParts == {} and p != ppSounds:
     a.previewParts = {ppLights}
     if a.realtime: a.toggleRealtime()
 
@@ -1010,6 +1019,51 @@ proc particleSpins(a: App): Table[int, SpinGroup] =
   for s in collectSpins(if a.geo != nil: a.geo else: Geometry(), parent, spin, members):
     for id in s.particles: result[id] = s
 
+proc loadParticlePlacements*(a: App, p: Project) =
+  a.previewDormant = p.preview or (not p.scratch and p.levelNumber in OriginalLevels)
+  a.envParticles = p.readEnvParticles
+  a.startupParticleTags = p.startupParticleTags
+  a.placedEvents = p.placedParticleEvents
+
+proc particleSounds*(a: App, cls: string): seq[string] =
+  ## Actual named sound references, including those reached via child particles.
+  let stamp = (a.pushCount, a.undoStack.len, a.redoStack.len)
+  if stamp != a.soundBadgeStamp:
+    a.soundBadgeCache.clear()
+    a.soundBadgeStamp = stamp
+  let root = cls.strip.toLowerAscii
+  if root.len == 0: return
+  if root in a.soundBadgeCache: return a.soundBadgeCache[root]
+  if not hasParticleCache(): return
+  var pending = @[root]
+  var visited: HashSet[string]
+  while pending.len > 0:
+    let name = pending.pop()
+    if name.len == 0 or name in visited: continue
+    visited.incl name
+    let obj = a.classes.getOrDefault(ParticlePrefix & name)
+    var node: XmlNode
+    if obj != nil: node = obj.node
+    else:
+      var path = originalParticlePath(name)
+      if a.proj != nil and fileExists(a.proj.particlePath(name)): path = a.proj.particlePath(name)
+      try: node = loadXml(path).child("Particle")
+      except CatchableError: continue
+    if node == nil: continue
+    proc remember(sounds: var seq[string], value: string) =
+      let sound = value.strip
+      if sound.len > 0 and sound notin sounds: sounds.add sound
+    result.remember(node.xpath("Options/FlyBySoundName").str)
+    for act in node.findAll("ImpulseSound") & node.findAll("AmbientSound"):
+      result.remember(act.xpath("Sound").str)
+    for emitter in node.findAll("Emitter"):
+      let child = emitter.xpath("Class").str.strip.toLowerAscii
+      if child.len > 0: pending.add child
+    for act in node.findAll("CollisionEffect"):
+      pending.add act.xpath("Effect").str.strip.toLowerAscii
+  result.sort()
+  a.soundBadgeCache[root] = result
+
 proc particleSource(a: App, o: LevelObject, nth: int): ParticleSource =
   let cls = o.node.xpath("OSD/Class").str.strip
   let flags = try: parseInt(o.node.xpath("OSD/Flags").str.strip) except ValueError: 0
@@ -1023,7 +1077,7 @@ proc particleSource(a: App, o: LevelObject, nth: int): ParticleSource =
   let started = tag == AutoStartTag or tag in a.particleScriptTags or tag in a.startupParticleTags
   let m = objectMatrix(vec3(0, 0, 0), o.rot)
   ParticleSource(id: (o.id, nth), cls: cls, pos: o.pos, flags: flags, decalScale: decal,
-    started: started,
+    started: started, audition: a.previewDormant, events: a.placedEvents.getOrDefault(tag),
     axes: [(m * vec3(1, 0, 0)).normalize, (m * vec3(0, 1, 0)).normalize, (m * vec3(0, 0, 1)).normalize])
 
 proc particleSources*(a: App, only: seq[LevelObject] = @[]): seq[ParticleSource] =
@@ -1039,6 +1093,12 @@ proc particleSources*(a: App, only: seq[LevelObject] = @[]): seq[ParticleSource]
         src.spin = spins[o.id].seconds
         src.pivot = spins[o.id].center
       result.add src
+  if only.len == 0 and "PART" notin a.layerHidden:
+    for i, env in a.envParticles:
+      result.add ParticleSource(id: (-1, i), cls: env.cls, pos: env.pos, axes: env.axes,
+        flags: env.flags, decalScale: env.decalScale, audition: a.previewDormant,
+        events: a.placedEvents.getOrDefault(env.tag),
+        started: env.tag == AutoStartTag or env.tag in a.startupParticleTags)
 
 # --- groups: membership and locking ----------------------------------------------------------
 
@@ -2116,7 +2176,7 @@ proc loadLayout*(a: App) =
     for n in j["realtimePreview"]:
       for p in PreviewPart:
         if $p == n.getStr: parts.incl p
-    if parts != {}: a.previewParts = parts
+    if parts != {} or j["realtimePreview"].len == 0: a.previewParts = parts
   a.showGizmos = j{"gizmos"}.getBool(a.showGizmos)
   a.snap = j{"snapToGrid"}.getBool(a.snap)
   a.uvLock = j{"uvLock"}.getBool(a.uvLock)
@@ -2131,6 +2191,7 @@ proc loadLayout*(a: App) =
     a.gizmoHidden.clear()
     for n in j["gizmosHidden"]: a.gizmoHidden.incl n.getStr
   a.showEditorOnly = j{"editorOnly"}.getBool(a.showEditorOnly)
+  if not j{"soundAreaMarkers"}.getBool(true): a.previewParts.excl ppSounds
   if j{"editorOnlyParts"} != nil and j["editorOnlyParts"].kind == JArray:
     var parts: set[EditorOnlyPart]
     for n in j["editorOnlyParts"]:
@@ -2500,7 +2561,11 @@ proc loadProject*(a: App, p: Project) =
   inc objEpoch
   a.rend.clearAll()
   a.proj = p
-  a.startupParticleTags = p.startupParticleTags
+  a.loadParticlePlacements(p)
+  a.particlePlaying.clear()
+  a.particlePlayNext.setLen 0
+  a.particleHaltNext.setLen 0
+  if p.preview and not a.realtime: a.toggleRealtime()
   a.particleTextureAttempts.clear()
   a.particleSim = nil
   openSoundsDir = p.soundsDir
@@ -2522,6 +2587,7 @@ proc loadProject*(a: App, p: Project) =
   a.classOrig.clear()
   a.classOnDiskRead = false
   a.classMarkStamp = (-1, -1, -1)
+  a.soundBadgeCache.clear()
   a.classParentStamp = (-1, -1, -1)
   a.className = ""
   a.classOther = ""
@@ -2632,7 +2698,9 @@ proc saveProject*(a: App) =
   a.saveGroups(a.proj.dir)
   let scriptsSaved = a.scripts.saveAll
   n += scriptsSaved
-  if scriptsSaved > 0: a.startupParticleTags = a.proj.startupParticleTags
+  if scriptsSaved > 0:
+    a.startupParticleTags = a.proj.startupParticleTags
+    a.placedEvents = a.proj.placedParticleEvents
   a.proj.save()
   a.cleanAt = a.undoStack.len
   a.say(if n > 0: &"Saved ({n} file(s))" else: "Nothing to save")

@@ -1894,6 +1894,24 @@ proc drawNotes(a: App, vi: int) =
     for j, l in lines:
       ui.text(l, vec2(r.x + 6, r.y + 3 + lh * j.float32), pm(255, 236, 170, al), FontSmall)
 
+proc drawSoundAreas(a: App, vi: int) =
+  let ui = a.ui
+  let body = a.views[vi].viewBody
+  for o in a.objects:
+    if o.tag != "SNDG" or not a.visible(o) or not a.entityGizmo(o): continue
+    let (box, lo, hi) = o.extentBox
+    let center = if box: (lo + hi) / 2 else: o.pos
+    let (ok, p) = a.toScreen(vi, center)
+    if not ok or not p.inside(body): continue
+    let cam = a.views[vi].cam
+    if cam.kind == vk3D and not o.selected and
+       ((center - cam.pos).length > a.notesRange or a.hiddenFrom(center, cam.pos, o.objectCode)): continue
+    let badge = rect(floor(p.x - 12), floor(p.y - 28), 24, 24)
+    ui.roundedRect(badge, colPanel, 4)
+    ui.roundedBorder(badge, if o.selected: colAccent else: colBorder, 4)
+    ui.icon("music20", badge.xy + badge.wh / 2, colWhite)
+    ui.tip(badge, "Sound area: " & o.node.xpath("OSD/Class").str)
+
 proc drawViewOverlays*(a: App) =
   ## View headers, handles, labels and the lasso (drawn by the UI layer).
   let ui = a.ui
@@ -2136,6 +2154,7 @@ proc drawViewOverlays*(a: App) =
         if n > 300: break
     else:
       a.drawNotes(i)
+    if a.soundEffectsOn: a.drawSoundAreas(i)
     ui.popClip()
   if a.drag.kind in {dkBox, dkSelRect}:
     let v = a.views[a.drag.view]
@@ -2157,7 +2176,7 @@ proc particlePanelRect*(a: App): Rect =
     if view < 0 or a.views[i].cam.kind == vk3D and a.views[view].cam.kind != vk3D: view = i
   if view < 0: return
   let b = a.views[view].viewBody
-  let (w, h) = (3 * 36 + 2 * 4 + 12 + 12'f32, 38 + 12'f32)
+  let (w, h) = (140'f32, 50'f32)
   if b.w < w + 24 or b.h < h + 24: return
   rect(b.x + b.w - w - 12, b.y + b.h - h - 12, w, h)
 

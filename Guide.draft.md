@@ -179,6 +179,16 @@ edit as you make it, and particles that a trigger volume's Entry or Inside scrip
 The preview also follows tagged particle start and stop commands at the start of
 the level's main function. A playing effect keeps a selectable marker at its emitter.
 
+On stock levels, right-click **Realtime preview** and turn on **Preview dormant
+emitters** to inspect effects that normally wait for a game trigger. This is on
+by default for stock levels. The preview also reads particle placements attached
+to level furniture.
+
+**View → Render → Sound effect**, below **Gizmos**, controls sound-area playback
+and its musical-note markers together. Hover over a note to see the sound name.
+You can keep particles off while listening to a sound area. In the Entity
+Browser, a particle's tooltip lists any sound resources it references.
+
 ### Entity Browser
 
 Ready-to-use entities in collapsible groups, with a search field. Drag one into a view,

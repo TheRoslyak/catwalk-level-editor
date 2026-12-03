@@ -96,6 +96,8 @@ const
   gfStairsUp* = 0x04'u32
   gfStairsDown* = 0x08'u32
   gfStairs* = 0x10'u32
+  gfJello* = 0x20'u32
+  gfBrokenGlass* = 0x40000'u32
   gfTriangle* = 0x40'u32
   gfTransparent* = 0x80'u32
   gfTwoSided* = 0x200'u32

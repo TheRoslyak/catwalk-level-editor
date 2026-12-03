@@ -147,20 +147,52 @@ proc particleCacheJob*(c: Config, logPath: string): Job =
       removeDir(work))]
   newJob("Extracting particles", logPath, steps)
 
-proc levelTextureDir*(oniDir: string): string =
+proc levelTextureDir*(p: Project): string =
   ## Where a project's own particle textures (decals) are extracted to.
-  particleDir() / "level" / $hash(oniDir.absolutePath)
+  var key = p.oniDir.absolutePath
+  if p.preview:
+    # The writable preview folder is shared by all levels in this process.
+    let pristine = previewCacheDir() / ("level" & $p.levelNumber)
+    key = pristine / p.envName
+    try: key.add ":" & readFile(pristine / ".stamp").strip
+    except IOError: discard
+  particleDir() / "level" / $hash(key)
 
-proc levelTextureJob*(c: Config, oniDir: string, names: seq[string], logPath: string): Job =
+proc levelTextureJob*(c: Config, p: Project, names: seq[string], logPath: string): Job =
   ## Extracts the textures the particles use that level 0 doesn't have from
   ## the project's oni folder.
-  let dst = levelTextureDir(oniDir)
+  let dst = levelTextureDir(p)
+  let oniDir = p.oniDir
+  let work = dst / ("source-" & $getCurrentProcessId())
+  var inputs: seq[string]
   newJob("Extracting the level's decal textures", logPath, @[
     action("Preparing", proc() = createDir(dst)),
-    commandFiles("Extracting decal textures", proc(): FileCommand =
-      result.head = c.oniSplitCmd & @["-extract:xml", dst]
+    commandEach("Locating particle textures", proc(): seq[seq[string]] =
+      var absent: seq[string]
       for n in names:
-        if fileExists(oniDir / "TXMP" & n & ".oni"): result.files.add oniDir / "TXMP" & n & ".oni"),
+        let path = oniDir / ("TXMP" & n & ".oni")
+        if fileExists(path): inputs.add path
+        else: absent.add n
+      if absent.len == 0: return
+      # Auditioning dormant sources can use textures shipped in another chapter.
+      let library = gameTextures(c.gameData, p.levelNumber)
+      var levels: HashSet[int]
+      for n in absent:
+        let key = n.toUpperAscii
+        if key notin library: continue
+        let (name, level) = library[key]
+        inputs.add work / $level / ("TXMP" & name & ".oni")
+        levels.incl level
+      for level in levels:
+        let dir = work / $level
+        createDir(dir)
+        result.add c.splitArgs("-export:TXMP", dir, c.gameData / ("level" & $level & "_Final.dat"))),
+    commandFiles("Extracting particle textures", proc(): FileCommand =
+      result.head = c.oniSplitCmd & @["-extract:xml", dst]
+      for path in inputs:
+        if fileExists(path): result.files.add path),
+    action("Finishing texture lookup", proc() =
+      if dirExists(work): removeDir(work)),
     action("Done", proc() = writeFile(dst / "done", names.join("\n")))])
 
 # --- classes ----------------------------------------------------------------------
@@ -237,6 +269,7 @@ type
     invisible, scaleToVelocity, useYScale, edgeFade, oneSidedEdgeFade, lensFlare: bool
     sky: bool   ## DrawAsSky: drawn with the sky, which the game never fogs (P3rDisplayClass).
     scale, yScale, rotation, alpha, tint: Value
+    lensTolerance: Value
     edgeFadeMin, edgeFadeMax: float32
     xOffset, xShorten: Value     ## Where the sprite sits along its X, and how much is cut off.
     hasContrail, contrailEmitter: bool  ## HasContrailData, IsContrailEmitter.
@@ -263,6 +296,8 @@ const EventNames = ["Update", "Pulse", "Start", "Stop", "BackgroundFxStart", "Ba
                     "Die", "NewAttractor", "DelayStart", "DelayStop"]
 const
   evUpdate = 0
+  evPulse = 1
+  evBackgroundStart = 4
   evStart = 2
   evStop = 3
   evHitWall = 6
@@ -481,6 +516,7 @@ proc parseClassXml(xml: string): PClass =
   cls.edgeFade = a.text("FadeOutOnEdge").isTrue
   cls.oneSidedEdgeFade = a.text("OneSidedEdgeFade").isTrue
   cls.lensFlare = a.text("LensFlare").isTrue
+  cls.lensTolerance = parseValue(a.sub("LensFlareDistance"), cls)
   cls.contrailEmitter = a.text("IsContrailEmitter").isTrue
   cls.maxContrail = parseValue(a.sub("MaxContrailDistance"), cls)
   cls.edgeFadeMin = (try: parseFloat(a.text("EdgeFadeMin")).float32 except ValueError: 0.5'f32)
@@ -549,7 +585,9 @@ type
     axes*: array[3, Vec3]
     decalScale*: Vec2
     flags*: int
-    started*: bool   ## A script starts it (AutoStartTag, or a trigger volume's): it gets Start too.
+    audition*: bool       ## Preview even placements that wait for an external game trigger.
+    events*: set[PreviewEvent]
+    started*: bool   ## Its script starts it at load (AutoStartTag): it gets Start too.
     spin*: float32   ## Its group's seconds per turn, 0 = none.
     pivot*: Vec3     ## On its group's axis.
 
@@ -601,7 +639,9 @@ type
     rng: Rand
     time, pending: float32
     geo: Geometry
-    grid: Grid
+    grid, sightGrid: Grid
+    sightStamp: seq[int32]
+    sightRay: int32
     gridVersion: int
     gridAt: float
     stamp: seq[int32]
@@ -1096,6 +1136,11 @@ proc updateGrid(s: ParticleSim, g: Geometry, now: float) =
   if g == nil: return
   if g == s.geo and (g.version == s.gridVersion or now - s.gridAt < RebuildEvery): return
   s.grid = buildGrid(g, collides)
+  # Oni's player line-of-sight mask differs from particle collision.
+  s.sightGrid = buildGrid(g, proc(f: Face): bool =
+    (f.flags and (gfInvisible or gfTransparent or gfJello or gfBrokenGlass)) == 0 and not f.isMarkerFace)
+  s.sightStamp = newSeq[int32](s.sightGrid.triangles)
+  s.sightRay = 0
   s.geo = g
   s.gridVersion = g.version
   s.gridAt = now
@@ -1157,16 +1202,26 @@ proc start(s: ParticleSim, src: ParticleSource) =
   ## The object creates its particle.
   s.placed[src.id] = src
   let played = src.id in s.played
-  if src.id in s.held or ((src.flags and NotInitiallyCreated) != 0 and not played): return
+  if src.id in s.held or ((src.flags and NotInitiallyCreated) != 0 and peCreate notin src.events and not (played or src.audition)): return
   s.current = src.id
   let p = s.create(s.classOf(src.cls), src.pos, src.axes)
   if p == nil: return
   p.placed = true
   p.decalScale = src.decalScale
-  if s.run(p, evCreate) or not (src.started or played): return
-  if s.run(p, evStart) or not played: return
+  if s.run(p, evCreate): return
+  let audition = played or (src.audition and src.events == {})
+  if src.started or peStart in src.events or audition:
+    if s.run(p, evStart): return
+  if peBackground in src.events and s.run(p, evBackgroundStart): return
+  if pePulse in src.events and s.run(p, evPulse): return
+  if peExplode in src.events:
+    discard s.run(p, evExplode)
+    return
+  if not audition: return
   # Explode-only classes: that's what a script would send them.
-  if p.cls.events[evStart].len == 0: discard s.run(p, evExplode)
+  if p.cls.events[evStart].len == 0:
+    if p.cls.events[evExplode].len > 0: discard s.run(p, evExplode)
+    elif src.audition: discard s.run(p, evPulse)
 
 proc stop(s: ParticleSim, id: SourceId) =
   ## The object's particles go, without their die events (those can emit).
@@ -1226,7 +1281,7 @@ proc sync*(s: ParticleSim, sources: seq[ParticleSource]) =
       continue
     let old = s.placed[src.id]
     if old.cls != src.cls or old.flags != src.flags or old.decalScale != src.decalScale or
-       old.started != src.started or old.spin != src.spin:
+       old.audition != src.audition or old.events != src.events or old.started != src.started or old.spin != src.spin:
       s.stop(src.id)
       s.start(src)
     elif old.pos != src.pos or old.axes != src.axes:
@@ -1351,7 +1406,7 @@ proc snapDecal(s: ParticleSim, p: Particle) =
         if flip: p.ax = [-p.ax[0], -p.ax[1], p.ax[2]]
         return
 
-proc sprites*(s: ParticleSim, camPos: Vec3): seq[SpriteInst] =
+proc sprites*(s: ParticleSim, camPos: Vec3, camForward = vec3(0, 0, 0)): seq[SpriteInst] =
   ## What to draw this frame. Lens flares behind level geometry (seen from
   ## camPos) are left out.
   s.visibleSources.clear()
@@ -1375,9 +1430,19 @@ proc sprites*(s: ParticleSim, camPos: Vec3): seq[SpriteInst] =
     let a = clamp(alpha * tint.w, 0, 1)
     if a <= 0.002: continue
     let pos = p.pos + (if cls.hasOffset: p.offset else: vec3(0, 0, 0))
-    if cls.lensFlare:
-      let (hit, _, _) = s.firstHit(camPos, pos)
-      if hit and (camPos - pos).length > 1: continue
+    if cls.lensFlare and s.sightGrid.triangles > 0:
+      let delta = pos - camPos
+      let forward = if camForward.lengthSq > 0: camForward else: delta.normalize
+      let tolerance = max(0'f32, s.f(cls.lensTolerance, p))
+      # Move the sampled point toward the viewer, as Oni does for inset lamps.
+      # The sprite itself remains at the emitter's position.
+      if dot(delta, forward) > 5 + tolerance:
+        inc s.sightRay
+        if s.sightRay == int32.high:
+          for mark in s.sightStamp.mitems: mark = 0
+          s.sightRay = 1
+        if blocked(addr s.sightGrid, camPos + forward * 5, pos - forward * tolerance,
+                   s.sightStamp, s.sightRay): continue
     var scale = s.f(cls.scale, p, 1)
     if cls.scaleToVelocity and byVelocity: scale *= p.vel.length + 1
     let yscale = if cls.useYScale: s.f(cls.yScale, p, 1) else: scale
@@ -1502,6 +1567,7 @@ proc contrails(s: ParticleSim, camPos: Vec3, tris: var seq[ParticleTri]) =
     if t.frames.len == 0: continue
     if sg.col.w <= 0.002 and sg.b.ccol.w <= 0.002: continue
     let (a, b) = (sg.a, sg.b)
+    s.visibleSources[a.source] = a.cpos
     let ca = rgba(sg.col)
     let cb = rgba(b.ccol)
     let tex = s.frameOf(t, a)
@@ -1536,7 +1602,8 @@ proc models(s: ParticleSim, tris: var seq[ParticleTri]) =
       if fileExists(particleDir() / "textures" / "TXMP" & b.tex & ".xml"):
         let t = s.textureOf(b.tex)
         if t.frames.len > 0: (tex, additive) = (s.frameOf(t, p), t.additive)
-      if tex.len == 0: continue
+      if tex.len == 0 or b.verts.len < 3: continue
+      s.visibleSources[p.source] = pos
       var i = 0
       while i + 2 < b.verts.len:
         var tri = ParticleTri(tex: tex, additive: additive, wrap: true, sky: cls.sky)

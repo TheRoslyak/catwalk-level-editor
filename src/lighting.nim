@@ -231,7 +231,7 @@ iterator cellsAlong(gr: ptr Grid, o, d: Vec3, len: float32): int32 =
     if cellI[axis] < 0 or cellI[axis] >= gr.dims[axis]: break
     tNext[axis] += tDelta[axis]
 
-proc blocked(gr: ptr Grid, o, target: Vec3, stamp: var seq[int32], ray: int32): bool =
+proc blocked*(gr: ptr Grid, o, target: Vec3, stamp: var seq[int32], ray: int32): bool =
   ## Whether a triangle lies between o and target.
   var d = target - o
   let len = d.length
