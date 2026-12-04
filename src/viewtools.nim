@@ -4867,7 +4867,8 @@ proc moveTextures(a: App, d: Vec2, rot: float32) =
   let faces = a.selectedFaceSet
   if faces.len == 0 or a.geo == nil: return
   let before = a.geo.clone
-  for fi in faces: a.geo.transformUVs(fi, d, vec2(1, 1), rot)
+  let pivot = a.geo.uvCenter(faces)
+  for fi in faces: a.geo.transformUVs(fi, pivot, d, vec2(1, 1), rot)
   a.geo.bump()
   a.push geoCmd("Move texture", before, a.geo)
 
@@ -4875,7 +4876,8 @@ proc flipTextures*(a: App, u: bool) =
   let faces = a.selectedFaceSet
   if faces.len == 0 or a.geo == nil: return
   let before = a.geo.clone
-  for fi in faces: a.geo.transformUVs(fi, vec2(0, 0), (if u: vec2(-1, 1) else: vec2(1, -1)), 0)
+  let pivot = a.geo.uvCenter(faces)
+  for fi in faces: a.geo.transformUVs(fi, pivot, vec2(0, 0), (if u: vec2(-1, 1) else: vec2(1, -1)), 0)
   a.geo.bump()
   a.push geoCmd("Flip texture", before, a.geo)
 

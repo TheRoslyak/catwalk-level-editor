@@ -333,6 +333,8 @@ type
     before*, after*: seq[string]
     indices*: seq[int]
     geoBefore*, geoAfter*: Geometry
+    hasTileMapping*: bool
+    tileBefore*, tileAfter*: TileMapping
     hasSel*: bool               ## Undo and redo put back selBefore / selAfter.
     selBefore*, selAfter*: SelState
     hasGroups*: bool            ## Undo and redo put back grpBefore / grpAfter.
@@ -439,6 +441,7 @@ type
     changed*: bool
 
   UvView* = object
+    tile*: TileMapping
     ## The Face tab's UV view (TrenchBroom's UvView and UvViewHelper): one
     ## face seen from the front, its texture spread over the whole view.
     geo*: Geometry                  ## With face: what it shows; the camera and origin
@@ -1689,6 +1692,7 @@ proc applyCmd(a: App, c: Cmd, undo: bool) =
     p.save()
   of ckVisibility: a.setVis(if undo: c.visBefore else: c.visAfter)
   of ckGeometry, ckSelect: discard
+  if c.hasTileMapping: a.uvView.tile = (if undo: c.tileBefore else: c.tileAfter)
   let g = if undo: c.geoBefore else: c.geoAfter
   if g != nil:
     let v = a.geo.version

@@ -91,6 +91,11 @@ header that names it:
 
 #### UV view
 
+Use **Tile selection** to lay a repeating texture across selected faces or pieces.
+**Tile size** sets the width and height of a repeat in world units. **Tile offset**
+moves the pattern in repeats (0.25 shifts it a quarter tile), and **Tile angle**
+turns it in degrees. Changes to these fields update the selected UVs live.
+
 With one face selected, the top of the Face page shows it from the front with its texture
 spread over the whole view, as TrenchBroom's UV editor does:
 

@@ -8,6 +8,7 @@ from pixie/fileformats/svg import parseSvg, newImage
 import theme, ui, icons, dialogs, menutree, xwin, colorpick
 import project, camera, render, appstate, viewtools, panels, objtemplates, music, pie, mcp, mcptools,
        screenshot, crashlog, setupwin, frameprof
+from geomops import TileMapping
 from library import renderPreviewsCli
 from lowpoly import lowPolyCli
 from splitmodel import splitCli
@@ -331,7 +332,7 @@ proc main() =
               spinAxis: 1, spinAngle: 90, spinSegments: 4,
               treeAnchor: -1,
               extrudeHover: -1, browserPress: (-1, vec2(0, 0)), scaleBySize: true, rotAxis: 1, newSky: Skies[0],
-              uvView: UvView(face: -1, height: DefaultUvViewH, grid: [1, 1]))
+              uvView: UvView(face: -1, height: DefaultUvViewH, grid: [1, 1], tile: TileMapping(size: [64.0, 64.0])))
   for c in Categories: a.browserOpen.incl c.generic
   a.loadLayout()
   a.loadPresets()

@@ -5844,23 +5844,26 @@ proc faceKey(a: App, faces: HashSet[int]): seq[int] =
   result = faces.toSeq
   result.sort
 
-proc faceEdit(a: App, label: string, fn: proc(fi: int)) =
+proc faceEdit(a: App, label: string, key: seq[int], change: proc(original: Geometry, merge: bool)) =
   ## A live edit from a Face tab field. Repeats of the same edit on the same
   ## faces (wheel steps, typing) merge into one undo step.
-  let faces = a.selectedFaceSet
-  if faces.len == 0 or a.geo == nil: return
-  let key = a.faceKey(faces)
+  if key.len == 0 or a.geo == nil: return
   let u = a.faceUndo
   let merge = u.label == label and u.geo == a.geo and u.version == a.geo.version and
               u.faces == key and u.depth == a.undoStack.len and a.undoStack.len > 0 and
               a.cleanAt != a.undoStack.len and a.redoStack.len == 0 and
               a.undoStack[^1].geoBefore != nil
   let before = if merge: nil else: a.geo.clone
-  for fi in key: fn(fi)
+  change((if merge: a.undoStack[^1].geoBefore else: before), merge)
   a.geo.bump()
   if merge: a.amendLast()
   else: a.push geoCmd(label, before, a.geo)
   a.faceUndo = (label, a.geo, a.geo.version, a.undoStack.len, key)
+
+proc faceEdit(a: App, label: string, fn: proc(fi: int)) =
+  let key = a.faceKey(a.selectedFaceSet)
+  a.faceEdit(label, key, proc(original: Geometry, merge: bool) =
+    for fi in key: fn(fi))
 
 include uvedit
 
@@ -5987,15 +5990,16 @@ proc drawFaceProps(a: App, x, y0, w: float32): float32 =
         let app = a
         let (val, idx) = (v, i)
         a.faceEdit(names[i], proc(fi: int) =
-          let old = app.texFrames.getOrDefault(fi)
+          let old = shown
           if not old.ok: return
           var t = old
           case idx
           of 0, 1: t.shift[idx] = val
           of 2, 3: t.scale[idx - 2] = val
           else: t.rot = val
-          app.texFrames[fi] = app.geo.setTexFrame(fi, old, t))
-        a.texFramesFor.version = a.geo.version
+          let updated = app.geo.setTexFrame(fi, old, t)
+          if key.len == 1: app.texFrames[fi] = updated)
+        if key.len == 1: a.texFramesFor.version = a.geo.version
     if i mod 2 == 1 or i == 4: y += 30
   # Script id and shade.
   let sr = a.propName("Script id", x, y, w, "For env_show and friends; 0 = none")
@@ -6486,7 +6490,12 @@ proc drawTextureBrowser(a: App, br: Rect) =
     if faces.len > 0:
       let app = a
       a.applyToFaces("Apply texture", proc(fi: int) =
-        app.geo.retexture(fi, t, app.densityFn))
+        let face = app.geo.faces[fi]
+        if faces.len > 1 and app.geo.fitUvAffine(face, faceAxes(app.geo.normal(face))).ok:
+          # Replacing a material on a mapped surface keeps its common UV grid.
+          app.geo.faces[fi].texture = t
+        else:
+          app.geo.retexture(fi, t, app.densityFn))
   # One Tab stop: the arrow keys move through the textures, Space/Enter apply one.
   let listFocused = ui.tabStop("tex.list", list)
   # Group headings: a click folds or unfolds the group.
